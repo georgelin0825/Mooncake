@@ -35,8 +35,9 @@ constexpr size_t kSlot = 64 << 10;
 constexpr size_t kStaging = 4 * kSlot;
 constexpr size_t kRegion = 1 << 20;
 
-// Host memory as staging, with a gate the owner's copy to host memory can be
-// held at.
+// Host memory as staging, with gates a copy out of a slot (the owner's copy
+// to host memory, a requester's read) and a copy into a slot can be held at:
+// a held copy is one still running.
 class GatedStaging final : public DeviceRelayStaging {
    public:
     explicit GatedStaging(int32_t device_id = 0)
@@ -44,17 +45,23 @@ class GatedStaging final : public DeviceRelayStaging {
     int32_t deviceId() const override { return memory_->deviceId(); }
     void* base() const override { return memory_->base(); }
     size_t size() const override { return memory_->size(); }
-    bool copyIn(void* staging, const void* host, size_t length) override {
-        return !fail_copies && memory_->copyIn(staging, host, length);
+    bool copyIn(void* staging, const void* local, size_t length) override {
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            ++arrived_in_;
+            cv_.notify_all();
+            cv_.wait(lock, [this] { return !closed_in_; });
+        }
+        return !fail_copies && memory_->copyIn(staging, local, length);
     }
-    bool copyOut(void* host, const void* staging, size_t length) override {
+    bool copyOut(void* local, const void* staging, size_t length) override {
         {
             std::unique_lock<std::mutex> lock(mutex_);
             ++arrived_;
             cv_.notify_all();
             cv_.wait(lock, [this] { return !closed_; });
         }
-        return !fail_copies && memory_->copyOut(host, staging, length);
+        return !fail_copies && memory_->copyOut(local, staging, length);
     }
     bool isHostMemory(const void* address) const override {
         return address != device_address;
@@ -68,12 +75,21 @@ class GatedStaging final : public DeviceRelayStaging {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             closed_ = false;
+            closed_in_ = false;
         }
         cv_.notify_all();
     }
     void waitForCopy() {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [this] { return arrived_ > 0; });
+    }
+    void closeIn() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closed_in_ = true;
+    }
+    void waitForCopyIn() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return arrived_in_ > 0; });
     }
 
     std::atomic<bool> fail_copies{false};
@@ -84,7 +100,9 @@ class GatedStaging final : public DeviceRelayStaging {
     std::mutex mutex_;
     std::condition_variable cv_;
     bool closed_ = false;
+    bool closed_in_ = false;
     size_t arrived_ = 0;
+    size_t arrived_in_ = 0;
 };
 
 struct Node {
@@ -520,6 +538,64 @@ TEST_F(DeviceRelayTest, BusyDeviceIsPassedOver) {
     EXPECT_EQ(deviceBytes(*requester.relay), freed);
     EXPECT_EQ(deviceBytes(*owner.relay), freed);
     EXPECT_EQ(std::memcmp(owner.region, data.data(), 4096), 0);
+    EXPECT_EQ(fallbacks, 0);
+}
+
+// A slot goes to the peer, or to the next transfer, only once the copy into
+// or out of it has finished: a copy still running when the slot moved on is
+// how a relayed put sends old bytes, or a relayed get has its slot
+// overwritten under it. The gates hold a copy as if it were still running.
+TEST_F(DeviceRelayTest, SlotMovesOnOnlyAfterItsCopy) {
+    // One slot for each role, on one device.
+    constexpr size_t kBig = kStaging / 2;
+    start({}, 1, kBig);
+    auto first = pattern(4096, 71), second = pattern(4096, 72);
+
+    // A put whose copy into the slot is still running: the owner has not
+    // been asked, and a second put waits for the slot.
+    requester.staging->closeIn();
+    auto put = requester.relay->submit(
+        {{owner.name, first.data(), remote(0), first.size()}},
+        TransferRequest::WRITE, countingFallback());
+    ASSERT_TRUE(put);
+    requester.staging->waitForCopyIn();
+    auto next = requester.relay->submit(
+        {{owner.name, second.data(), remote(8192), second.size()}},
+        TransferRequest::WRITE, countingFallback());
+    ASSERT_TRUE(next);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(owner.relay->stats().served_requests, 0u);
+    EXPECT_FALSE(TransferFuture(put).isReady());
+    EXPECT_FALSE(TransferFuture(next).isReady());
+    requester.staging->open();
+    ASSERT_EQ(TransferFuture(put).get(), ErrorCode::OK);
+    ASSERT_EQ(TransferFuture(next).get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, first.data(), first.size()), 0);
+    EXPECT_EQ(std::memcmp(owner.region + 8192, second.data(), second.size()),
+              0);
+
+    // A get whose copy out of the slot is still running: a put waiting for
+    // the slot does not overwrite it, so the get reads what it asked for.
+    std::vector<char> back(first.size());
+    auto third = pattern(4096, 73);
+    requester.staging->close();
+    auto get = requester.relay->submit(
+        {{owner.name, back.data(), remote(0), back.size()}},
+        TransferRequest::READ, countingFallback());
+    ASSERT_TRUE(get);
+    requester.staging->waitForCopy();
+    auto overwrite = requester.relay->submit(
+        {{owner.name, third.data(), remote(16384), third.size()}},
+        TransferRequest::WRITE, countingFallback());
+    ASSERT_TRUE(overwrite);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(owner.relay->stats().served_requests, 3u);
+    EXPECT_FALSE(TransferFuture(get).isReady());
+    requester.staging->open();
+    ASSERT_EQ(TransferFuture(get).get(), ErrorCode::OK);
+    ASSERT_EQ(TransferFuture(overwrite).get(), ErrorCode::OK);
+    EXPECT_EQ(back, first);
+    EXPECT_EQ(std::memcmp(owner.region + 16384, third.data(), third.size()), 0);
     EXPECT_EQ(fallbacks, 0);
 }
 
