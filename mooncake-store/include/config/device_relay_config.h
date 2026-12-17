@@ -21,6 +21,8 @@ struct DeviceRelayConfig {
     bool same_host = false;
     // Smaller transfers stay on the transfer engine.
     size_t min_bytes = 0;
+    // Also relay transfers whose local buffer is device memory.
+    bool device_source = true;
 
     static DeviceRelayConfig FromEnvironment();
 };

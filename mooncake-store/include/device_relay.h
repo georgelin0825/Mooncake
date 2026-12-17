@@ -59,6 +59,8 @@ class DeviceRelayStaging {
     virtual bool copyIn(void* staging, const void* host, size_t length) = 0;
     virtual bool copyOut(void* host, const void* staging, size_t length) = 0;
     virtual bool isHostMemory(const void* address) const = 0;
+    // Device memory this process can copy from and to (not host memory).
+    virtual bool isDeviceMemory(const void*) const { return false; }
 };
 
 // `bytes` of device memory on each of `devices`, or on every device the
@@ -82,6 +84,10 @@ struct DeviceRelayOptions {
     bool same_host = false;
     // Smaller transfers stay on the transfer engine.
     size_t min_bytes = 0;
+    // Also relay transfers whose local buffer is device memory of this
+    // process (an engine's registered KV pool): the slot copy is device to
+    // device.
+    bool device_source = true;
     std::chrono::milliseconds rpc_timeout{60000};
     // How long a peer that failed, or has no relay, is left alone, and how
     // long what is known about a peer is trusted.

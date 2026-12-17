@@ -244,18 +244,30 @@ class HipRelayStaging final : public DeviceRelayStaging {
     size_t size() const override { return size_; }
     // The copies run on whichever thread serves the transfer, so each one
     // selects the staging device first.
-    bool copyIn(void* staging, const void* host, size_t length) override {
+    // The local side of a piece is host memory (a DRAM segment or a host
+    // buffer) or, for a client that moves device memory such as an engine's
+    // KV staging pool, device memory of this process: then the copy into or
+    // out of the slot stays on the devices.
+    bool copyIn(void* staging, const void* local, size_t length) override {
         device_->SetContext(device_id_);
-        return device_->Copy(staging, host, length,
-                             device::CopyDirection::kHostToDevice);
+        return device_->Copy(staging, local, length,
+                             isHostMemory(local)
+                                 ? device::CopyDirection::kHostToDevice
+                                 : device::CopyDirection::kDeviceToDevice);
     }
-    bool copyOut(void* host, const void* staging, size_t length) override {
+    bool copyOut(void* local, const void* staging, size_t length) override {
         device_->SetContext(device_id_);
-        return device_->Copy(host, staging, length,
-                             device::CopyDirection::kDeviceToHost);
+        return device_->Copy(local, staging, length,
+                             isHostMemory(local)
+                                 ? device::CopyDirection::kDeviceToHost
+                                 : device::CopyDirection::kDeviceToDevice);
     }
     bool isHostMemory(const void* address) const override {
         return device_->QueryPointer(address).kind == device::MemoryKind::kHost;
+    }
+    bool isDeviceMemory(const void* address) const override {
+        return device_->QueryPointer(address).kind ==
+               device::MemoryKind::kDevice;
     }
 
    private:
@@ -476,9 +488,16 @@ class DeviceRelay::Impl {
             if (remote < address + size && address < remote + length)
                 return false;
         }
+        // Host memory, or device memory of this process when the relay may
+        // carry it (MC_STORE_DEVICE_RELAY_DEVICE_SOURCE, on by default): the
+        // slot copy is then device to device and the middle hop is unchanged.
         for (const auto& slice : slices) {
-            if (slice.ptr && !stagings_.front()->isHostMemory(slice.ptr))
-                return false;
+            if (!slice.ptr) continue;
+            const auto& staging = *stagings_.front();
+            if (staging.isHostMemory(slice.ptr)) continue;
+            if (options_.device_source && staging.isDeviceMemory(slice.ptr))
+                continue;
+            return false;
         }
         return true;
     }

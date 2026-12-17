@@ -65,6 +65,8 @@ DeviceRelayConfig DeviceRelayConfig::FromEnvironment() {
         Environ::ReadOr(Variables::MC_STORE_DEVICE_RELAY_SAME_HOST, false);
     config.min_bytes = Environ::ReadOr(
         Variables::MC_STORE_DEVICE_RELAY_MIN_BYTES, uint64_t{0});
+    config.device_source = Environ::ReadOr(
+        Variables::MC_STORE_DEVICE_RELAY_DEVICE_SOURCE, true);
     return config;
 }
 

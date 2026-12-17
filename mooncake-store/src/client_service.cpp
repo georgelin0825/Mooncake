@@ -1280,6 +1280,7 @@ void Client::InitDeviceRelay() {
     options.slot_bytes = config.slot_bytes;
     options.same_host = config.same_host;
     options.min_bytes = config.min_bytes;
+    options.device_source = config.device_source;
     auto relay = std::make_shared<store::DeviceRelay>(
         transfer_engine_, std::move(stagings), options, GetSegmentEndpoint());
     if (!relay->start("0.0.0.0", getHostNameWithoutPort(

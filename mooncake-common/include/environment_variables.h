@@ -283,6 +283,7 @@ struct DeviceRelayEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_DEVICE_RELAY_DEVICES);
     MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_SAME_HOST);
     MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_MIN_BYTES);
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_DEVICE_SOURCE);
 };
 
 struct FilereadWorkerPoolEnvironmentVariables {
