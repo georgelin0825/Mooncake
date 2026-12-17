@@ -295,6 +295,12 @@ struct DeviceRelayEnvironmentVariables {
     MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_DEVICE_SOURCE);
 };
 
+struct DeviceSegmentEnvironmentVariables {
+    // Device ordinal whose memory holds this client's global segment
+    // (protocol "hip"); unset keeps the segment in host memory.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_SEGMENT_DEVICE);
+};
+
 struct PlacementEnvironmentVariables {
     // Master: a put naming preferred segments goes to those segments only,
     // tried in the order named.
