@@ -42,13 +42,29 @@ namespace mooncake::store {
 // host buffer can copy it to or from its accelerator. Each client therefore
 // runs a small RPC service; the client starting a transfer stages its side
 // and asks the segment owner to do the rest.
+//
+// With DeviceRelayOptions::device_source (on by default) the client starting
+// a transfer may hold its side in device memory too (a KV cache on the GPU,
+// say):
+//
+//   device buffer -> local staging (copy on the device) -> peer staging
+//                 -> peer host segment
+//
+// Only the owner's side has to be host memory. A target in device memory of
+// the peer is never relayed: the device transport reaches it in one hop.
+//
+// The staging copies return only once the copy has finished (see
+// AcceleratorDevice::Copy): a slot is handed to the peer, or to the next
+// round, right after its copy returns.
 
 // Location under which a client registers its staging memory. Device
 // transports publish the location as the buffer name, which is how peers
 // learn the address of the relay service: "device-relay:<host>:<port>".
 inline constexpr std::string_view kDeviceRelayLocationPrefix = "device-relay:";
 
-// Staging memory on one device and the copies between it and host memory.
+// Staging memory on one device and the copies between it and local memory:
+// host memory, or device memory of this process. A copy returns once it has
+// finished.
 class DeviceRelayStaging {
    public:
     virtual ~DeviceRelayStaging() = default;
@@ -56,11 +72,15 @@ class DeviceRelayStaging {
     virtual int32_t deviceId() const = 0;
     virtual void* base() const = 0;
     virtual size_t size() const = 0;
-    virtual bool copyIn(void* staging, const void* host, size_t length) = 0;
-    virtual bool copyOut(void* host, const void* staging, size_t length) = 0;
+    virtual bool copyIn(void* staging, const void* local, size_t length) = 0;
+    virtual bool copyOut(void* local, const void* staging, size_t length) = 0;
     virtual bool isHostMemory(const void* address) const = 0;
     // Device memory this process can copy from and to (not host memory).
     virtual bool isDeviceMemory(const void*) const { return false; }
+    // The device `address` is on, or -1 for memory of no device.
+    virtual int32_t deviceOf(const void* address) const {
+        return isDeviceMemory(address) ? deviceId() : -1;
+    }
 };
 
 // `bytes` of device memory on each of `devices`, or on every device the
@@ -86,7 +106,8 @@ struct DeviceRelayOptions {
     size_t min_bytes = 0;
     // Also relay transfers whose local buffer is device memory of this
     // process (an engine's registered KV pool): the slot copy is device to
-    // device.
+    // device. A round then takes a slot on the buffer's device when one is
+    // free, else the next device's in turn.
     bool device_source = true;
     std::chrono::milliseconds rpc_timeout{60000};
     // How long a peer that failed, or has no relay, is left alone, and how
@@ -113,6 +134,8 @@ struct DeviceRelayStats {
     uint64_t served_bytes = 0;
     uint64_t rejected_requests = 0;
     uint64_t retired_slots = 0;
+    // Relayed operations whose local buffers were device memory.
+    uint64_t device_source_ops = 0;
     // Bytes staged on each device, for either role.
     struct Device {
         int32_t device_id = 0;

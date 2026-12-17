@@ -46,6 +46,7 @@ class GatedStaging final : public DeviceRelayStaging {
     void* base() const override { return memory_->base(); }
     size_t size() const override { return memory_->size(); }
     bool copyIn(void* staging, const void* local, size_t length) override {
+        if (isDeviceMemory(local)) ++device_copies;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             ++arrived_in_;
@@ -55,6 +56,7 @@ class GatedStaging final : public DeviceRelayStaging {
         return !fail_copies && memory_->copyIn(staging, local, length);
     }
     bool copyOut(void* local, const void* staging, size_t length) override {
+        if (isDeviceMemory(local)) ++device_copies;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             ++arrived_;
@@ -64,7 +66,15 @@ class GatedStaging final : public DeviceRelayStaging {
         return !fail_copies && memory_->copyOut(local, staging, length);
     }
     bool isHostMemory(const void* address) const override {
-        return address != device_address;
+        const char* begin = static_cast<const char*>(device_address);
+        const char* at = static_cast<const char*>(address);
+        return !begin || at < begin || at >= begin + device_length;
+    }
+    bool isDeviceMemory(const void* address) const override {
+        return !isHostMemory(address);
+    }
+    int32_t deviceOf(const void* address) const override {
+        return isHostMemory(address) ? -1 : device_of_buffer;
     }
 
     void close() {
@@ -93,7 +103,12 @@ class GatedStaging final : public DeviceRelayStaging {
     }
 
     std::atomic<bool> fail_copies{false};
+    // [device_address, device_address + device_length) is device memory of
+    // device `device_of_buffer`.
     const void* device_address = nullptr;
+    size_t device_length = 1;
+    int32_t device_of_buffer = 0;
+    std::atomic<int> device_copies{0};
 
    private:
     std::unique_ptr<DeviceRelayStaging> memory_;
@@ -353,6 +368,8 @@ TEST_F(DeviceRelayTest, FailedStagingCopyFallsBack) {
 TEST_F(DeviceRelayTest, Eligibility) {
     DeviceRelayOptions options;
     options.min_bytes = 1024;
+    // Device memory is carried by default; here it is not.
+    options.device_source = false;
     start(options);
     std::vector<char> data(4096);
     const std::vector<Slice> slices{{data.data(), data.size()}};
@@ -538,6 +555,124 @@ TEST_F(DeviceRelayTest, BusyDeviceIsPassedOver) {
     EXPECT_EQ(deviceBytes(*requester.relay), freed);
     EXPECT_EQ(deviceBytes(*owner.relay), freed);
     EXPECT_EQ(std::memcmp(owner.region, data.data(), 4096), 0);
+    EXPECT_EQ(fallbacks, 0);
+}
+
+// device_source is on by default.
+TEST_F(DeviceRelayTest, DeviceMemoryIsRelayed) {
+    start();
+    const size_t size = 3 * kSlot + 99;
+    auto data = pattern(size, 41);
+    requester.staging->device_address = data.data();
+    requester.staging->device_length = size;
+    EXPECT_TRUE(requester.relay->eligible(owner.name, remote(0), size,
+                                          {{data.data(), size}}));
+    ASSERT_EQ(run({{owner.name, data.data(), remote(0), size}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), size), 0);
+
+    std::vector<char> back(size + 2, 0x5a);
+    requester.staging->device_address = back.data() + 1;
+    requester.staging->device_length = size;
+    ASSERT_EQ(run({{owner.name, back.data() + 1, remote(0), size}},
+                  TransferRequest::READ),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(back.data() + 1, data.data(), size), 0);
+    EXPECT_EQ(back.front(), 0x5a);
+    EXPECT_EQ(back.back(), 0x5a);
+    // Four rounds each way, each copied on the device at this end; the owner
+    // copies to and from host memory as ever.
+    EXPECT_EQ(requester.staging->device_copies, 8);
+    EXPECT_EQ(owner.staging->device_copies, 0);
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.relayed_ops, 2u);
+    EXPECT_EQ(stats.relayed_bytes, 2 * size);
+    EXPECT_EQ(stats.device_source_ops, 2u);
+    EXPECT_EQ(owner.relay->stats().served_requests, 8u);
+    EXPECT_EQ(fallbacks, 0);
+
+    // Host and device buffers in one operation: each piece is copied its way.
+    requester.staging->device_copies = 0;
+    auto host = pattern(1000, 42);
+    requester.staging->device_address = data.data();
+    requester.staging->device_length = size;
+    ASSERT_EQ(run({{owner.name, host.data(), remote(0), host.size()},
+                   {owner.name, data.data(), remote(8192), 2000}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, host.data(), host.size()), 0);
+    EXPECT_EQ(std::memcmp(owner.region + 8192, data.data(), 2000), 0);
+    EXPECT_EQ(requester.staging->device_copies, 1);
+    EXPECT_EQ(requester.relay->stats().device_source_ops, 3u);
+}
+
+TEST_F(DeviceRelayTest, DeviceBufferTakesASlotOnItsDevice) {
+    start({}, 3);
+    // A buffer on device 2: every round stages there at this end.
+    auto data = pattern(6 * kSlot, 43);
+    requester.staging->device_address = data.data();
+    requester.staging->device_length = data.size();
+    requester.staging->device_of_buffer = 2;
+    ASSERT_EQ(run({{owner.name, data.data(), remote(0), data.size()}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), data.size()), 0);
+    EXPECT_EQ(deviceBytes(*requester.relay),
+              (std::vector<uint64_t>{0, 0, 6 * kSlot}));
+    // The owner's side takes its devices in turn as ever.
+    EXPECT_EQ(deviceBytes(*owner.relay), std::vector<uint64_t>(3, 2 * kSlot));
+
+    // A host buffer goes on with the turn where it was.
+    auto host = pattern(kSlot, 44);
+    ASSERT_EQ(run({{owner.name, host.data(), remote(6 * kSlot), host.size()}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(deviceBytes(*requester.relay),
+              (std::vector<uint64_t>{kSlot, 0, 6 * kSlot}));
+    EXPECT_EQ(requester.relay->stats().device_source_ops, 1u);
+    EXPECT_EQ(fallbacks, 0);
+}
+
+TEST_F(DeviceRelayTest, BusyBufferDeviceFallsBackToTheTurn) {
+    // One slot for each role on each of two devices.
+    constexpr size_t kBig = kStaging / 2;
+    start({}, 2, kBig);
+    // Device memory of device 1: a buffer to write from, one to read into.
+    std::vector<char> device_memory(4096 + 2 * kBig);
+    auto data = pattern(4096, 45);
+    std::memcpy(device_memory.data(), data.data(), data.size());
+    requester.staging->device_address = device_memory.data();
+    requester.staging->device_length = device_memory.size();
+    requester.staging->device_of_buffer = 1;
+    auto stored = pattern(2 * kBig, 46);
+    std::memcpy(owner.region + 4096, stored.data(), stored.size());
+
+    // A write the owner does not finish holds the slot of device 1 here and
+    // that of device 0 at the owner.
+    owner.staging->close();
+    auto held = requester.relay->submit(
+        {{owner.name, device_memory.data(), remote(0), 4096}},
+        TransferRequest::WRITE, countingFallback());
+    ASSERT_TRUE(held);
+    owner.staging->waitForCopy();
+
+    // The next buffer on device 1 stages on device 0 rather than waiting.
+    char* back = device_memory.data() + 4096;
+    ASSERT_EQ(run({{owner.name, back, remote(4096), 2 * kBig}},
+                  TransferRequest::READ),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(back, stored.data(), stored.size()), 0);
+    EXPECT_EQ(deviceBytes(*requester.relay),
+              (std::vector<uint64_t>{2 * kBig, 0}));
+    EXPECT_EQ(deviceBytes(*owner.relay), (std::vector<uint64_t>{0, 2 * kBig}));
+
+    owner.staging->open();
+    EXPECT_EQ(TransferFuture(held).get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), data.size()), 0);
+    EXPECT_EQ(deviceBytes(*requester.relay),
+              (std::vector<uint64_t>{2 * kBig, 4096}));
+    EXPECT_EQ(requester.relay->stats().device_source_ops, 2u);
     EXPECT_EQ(fallbacks, 0);
 }
 

@@ -126,14 +126,21 @@ class SlotPool {
         stopped_ = false;
     }
 
-    std::optional<Slot> acquire() {
+    // A slot of device `preferred` when it has one free; the turn of the
+    // other devices stays where it was.
+    std::optional<Slot> acquire(std::optional<size_t> preferred = {}) {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock,
                  [this] { return stopped_ || live_ == 0 || available_ > 0; });
         if (available_ == 0) return std::nullopt;
         size_t device = next_;
-        while (free_[device].empty()) device = (device + 1) % free_.size();
-        next_ = (device + 1) % free_.size();
+        if (preferred && *preferred < free_.size() &&
+            !free_[*preferred].empty()) {
+            device = *preferred;
+        } else {
+            while (free_[device].empty()) device = (device + 1) % free_.size();
+            next_ = (device + 1) % free_.size();
+        }
         Slot slot{device, free_[device].back()};
         free_[device].pop_back();
         --available_;
@@ -269,6 +276,10 @@ class HipRelayStaging final : public DeviceRelayStaging {
         return device_->QueryPointer(address).kind ==
                device::MemoryKind::kDevice;
     }
+    int32_t deviceOf(const void* address) const override {
+        const auto info = device_->QueryPointer(address);
+        return info.kind == device::MemoryKind::kDevice ? info.device_id : -1;
+    }
 
    private:
     const device::AcceleratorDevice* device_;
@@ -337,7 +348,10 @@ class DeviceRelay::Impl {
           device_bytes_(stagings_.size()),
           options_(options),
           segment_name_(std::move(segment_name)),
-          requester_(UuidToString(generate_uuid())) {}
+          requester_(UuidToString(generate_uuid())) {
+        for (size_t i = 0; i < stagings_.size(); ++i)
+            staging_of_device_.emplace(stagings_[i]->deviceId(), i);
+    }
 
     ~Impl() { stop(); }
 
@@ -445,7 +459,8 @@ class DeviceRelay::Impl {
                            std::to_string(device.bytes);
             }
             LOG(INFO) << "Device relay stopped: relayed " << s.relayed_ops
-                      << " ops / " << s.relayed_bytes << " bytes, "
+                      << " ops / " << s.relayed_bytes << " bytes ("
+                      << s.device_source_ops << " from device memory), "
                       << s.fallback_ops << " fell back, " << s.failed_ops
                       << " failed; served " << s.served_requests
                       << " requests / " << s.served_bytes << " bytes, rejected "
@@ -527,6 +542,7 @@ class DeviceRelay::Impl {
         s.served_bytes = served_bytes_.load();
         s.rejected_requests = rejected_requests_.load();
         s.retired_slots = retired_slots_.load();
+        s.device_source_ops = device_source_ops_.load();
         for (size_t i = 0; i < stagings_.size(); ++i) {
             s.devices.push_back(
                 {stagings_[i]->deviceId(), device_bytes_[i].load()});
@@ -905,7 +921,25 @@ class DeviceRelay::Impl {
         return Outcome::kDone;
     }
 
-    Outcome relay(const Operation& op, Clients& clients, uint64_t& bytes) {
+    // Where a round for a buffer on `device` stages: a slot on that device,
+    // so the copy between them stays on it.
+    std::optional<size_t> slotDevice(int32_t device) const {
+        if (device < 0) return std::nullopt;
+        auto it = staging_of_device_.find(device);
+        if (it == staging_of_device_.end()) return std::nullopt;
+        return it->second;
+    }
+
+    Outcome relay(const Operation& op, Clients& clients, uint64_t& bytes,
+                  bool& device_source) {
+        // The device each local buffer is on, -1 for host memory.
+        std::vector<int32_t> devices(op.transfers.size(), -1);
+        if (options_.device_source) {
+            for (size_t i = 0; i < op.transfers.size(); ++i) {
+                devices[i] = stagings_.front()->deviceOf(op.transfers[i].local);
+                device_source = device_source || devices[i] >= 0;
+            }
+        }
         size_t index = 0;
         uint64_t done = 0;
         std::vector<Piece> pieces;
@@ -914,8 +948,9 @@ class DeviceRelay::Impl {
             const auto peer = lookup(endpoint);
             if (!peer) return Outcome::kRedo;
             // A slot for every round rather than for the transfer, so that
-            // one large transfer goes over all devices too.
-            const auto slot = outbound_.acquire();
+            // one large transfer goes over all devices too; a device buffer
+            // keeps to its own device while it has a slot free.
+            const auto slot = outbound_.acquire(slotDevice(devices[index]));
             if (!slot) return Outcome::kRedo;
 
             // One round: what fits the slot, for one peer.
@@ -982,11 +1017,13 @@ class DeviceRelay::Impl {
                 queue_.pop_front();
             }
             uint64_t bytes = 0;
+            bool device_source = false;
             ErrorCode result = ErrorCode::TRANSFER_FAIL;
-            switch (relay(op, clients, bytes)) {
+            switch (relay(op, clients, bytes, device_source)) {
                 case Outcome::kDone:
                     ++relayed_ops_;
                     relayed_bytes_ += bytes;
+                    if (device_source) ++device_source_ops_;
                     result = ErrorCode::OK;
                     break;
                 case Outcome::kRedo:
@@ -1010,6 +1047,8 @@ class DeviceRelay::Impl {
     // One buffer for each device, and the bytes staged in it.
     std::vector<std::unique_ptr<DeviceRelayStaging>> stagings_;
     std::vector<std::atomic<uint64_t>> device_bytes_;
+    // Index in `stagings_` by device id.
+    std::unordered_map<int32_t, size_t> staging_of_device_;
     const DeviceRelayOptions options_;
     const std::string segment_name_;
     const std::string requester_;
@@ -1050,6 +1089,7 @@ class DeviceRelay::Impl {
     std::atomic<uint64_t> served_bytes_{0};
     std::atomic<uint64_t> rejected_requests_{0};
     std::atomic<uint64_t> retired_slots_{0};
+    std::atomic<uint64_t> device_source_ops_{0};
 };
 
 DeviceRelay::DeviceRelay(
