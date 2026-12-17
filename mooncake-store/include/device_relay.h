@@ -54,6 +54,11 @@ namespace mooncake::store {
 // Only the owner's side has to be host memory. A target in device memory of
 // the peer is never relayed: the device transport reaches it in one hop.
 //
+// A transfer larger than a slot goes in rounds of one slot each, and up to
+// DeviceRelayOptions::max_rounds_in_flight rounds of one operation run at
+// once, each in a slot of its own; the operation completes, or falls back,
+// once none of its rounds is running any more.
+//
 // The staging copies return only once the copy has finished (see
 // AcceleratorDevice::Copy): a slot is handed to the peer, or to the next
 // round, right after its copy returns.
@@ -113,6 +118,11 @@ struct DeviceRelayOptions {
     // device. A round then takes a slot on the buffer's device when one is
     // free, else the next device's in turn.
     bool device_source = true;
+    // Rounds of one operation that run at once, each in a slot of its own,
+    // so that one large transfer keeps several slots and devices busy. An
+    // operation whose transfers write the same bytes twice runs its rounds
+    // one after the other, in order. 1 always does.
+    size_t max_rounds_in_flight = 4;
     std::chrono::milliseconds rpc_timeout{60000};
     // How long a peer that failed, or has no relay, is left alone, and how
     // long what is known about a peer is trusted.
@@ -155,6 +165,10 @@ struct DeviceRelayStats {
     uint64_t retired_slots = 0;
     // Relayed operations whose local buffers were device memory.
     uint64_t device_source_ops = 0;
+    // Rounds run for this client's operations, and the most rounds of one
+    // operation that ran at once.
+    uint64_t rounds = 0;
+    uint64_t peak_rounds_in_flight = 0;
     // Strict mode: transfers failed rather than handed to the transfer
     // engine, by reason.
     struct Refused {
@@ -257,10 +271,12 @@ class DeviceRelay {
     // rate.
     void refuse(Refusal reason, const std::string& endpoint);
 
-    // Runs the transfers in order. `fallback` redoes all of them on the
-    // transfer engine when the relay gives up, which it only does once the
-    // peer has stopped touching the memory involved. In strict mode it is
-    // not run: the operation fails with UNAVAILABLE_IN_CURRENT_MODE.
+    // Runs the transfers, in rounds of up to a slot each, several rounds at
+    // once (DeviceRelayOptions::max_rounds_in_flight). `fallback` redoes all
+    // of them on the transfer engine when the relay gives up, which it only
+    // does once no round is running and the peer has stopped touching the
+    // memory involved. In strict mode it is not run: the operation fails
+    // with UNAVAILABLE_IN_CURRENT_MODE.
     using Fallback = std::function<ErrorCode()>;
     std::shared_ptr<OperationState> submit(
         std::vector<DeviceRelayTransfer> transfers,

@@ -293,6 +293,8 @@ struct DeviceRelayEnvironmentVariables {
     MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_SAME_HOST);
     MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_MIN_BYTES);
     MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_DEVICE_SOURCE);
+    // Rounds of one relayed operation that run at once (1-64).
+    MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT);
     // Host memory of another host goes through the relay or fails: never
     // through the transfer engine, which could take the network.
     MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_STRICT);

@@ -97,6 +97,17 @@ DeviceRelayConfig DeviceRelayConfig::FromEnvironment() {
         Variables::MC_STORE_DEVICE_RELAY_MIN_BYTES, uint64_t{0});
     config.device_source =
         Environ::ReadOr(Variables::MC_STORE_DEVICE_RELAY_DEVICE_SOURCE, true);
+    constexpr uint64_t kMaxRoundsInFlight = 64;
+    const uint64_t rounds =
+        Environ::ReadOr(Variables::MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT,
+                        uint64_t{config.rounds_in_flight});
+    if (rounds == 0 || rounds > kMaxRoundsInFlight) {
+        LOG(WARNING) << "MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT=" << rounds
+                     << " is not between 1 and " << kMaxRoundsInFlight
+                     << ", device relay stays off";
+        return off();
+    }
+    config.rounds_in_flight = rounds;
 
     const uint64_t port =
         Environ::ReadOr(Variables::MC_STORE_DEVICE_RELAY_PORT, uint64_t{0});

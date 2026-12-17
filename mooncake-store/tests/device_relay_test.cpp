@@ -93,6 +93,12 @@ class GatedStaging final : public DeviceRelayStaging {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [this] { return arrived_ > 0; });
     }
+    // Whether `count` copies out of a slot have arrived within `timeout`.
+    bool waitForCopies(size_t count, std::chrono::milliseconds timeout =
+                                         std::chrono::seconds(10)) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, timeout, [&] { return arrived_ >= count; });
+    }
     void closeIn() {
         std::lock_guard<std::mutex> lock(mutex_);
         closed_in_ = true;
@@ -608,7 +614,11 @@ TEST_F(DeviceRelayTest, DeviceMemoryIsRelayed) {
 }
 
 TEST_F(DeviceRelayTest, DeviceBufferTakesASlotOnItsDevice) {
-    start({}, 3);
+    // As many rounds at once as a device has slots for this client, so that
+    // every round finds one free on the buffer's device.
+    DeviceRelayOptions options;
+    options.max_rounds_in_flight = 2;
+    start(options, 3);
     // A buffer on device 2: every round stages there at this end.
     auto data = pattern(6 * kSlot, 43);
     requester.staging->device_address = data.data();
@@ -731,6 +741,89 @@ TEST_F(DeviceRelayTest, SlotMovesOnOnlyAfterItsCopy) {
     ASSERT_EQ(TransferFuture(overwrite).get(), ErrorCode::OK);
     EXPECT_EQ(back, first);
     EXPECT_EQ(std::memcmp(owner.region + 16384, third.data(), third.size()), 0);
+    EXPECT_EQ(fallbacks, 0);
+}
+
+// The rounds of one large operation run at once, each in a slot of its own,
+// and every byte still lands where it belongs.
+TEST_F(DeviceRelayTest, RoundsOfOneOperationOverlap) {
+    // One device: two slots for each role at both ends.
+    start();
+    const size_t size = 8 * kSlot - 77;
+    auto data = pattern(size, 81);
+    // The owner holds its copies to host memory: rounds running at once
+    // meet there.
+    owner.staging->close();
+    auto put =
+        requester.relay->submit({{owner.name, data.data(), remote(33), size}},
+                                TransferRequest::WRITE, countingFallback());
+    ASSERT_TRUE(put);
+    EXPECT_TRUE(owner.staging->waitForCopies(2));
+    owner.staging->open();
+    ASSERT_EQ(TransferFuture(put).get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region + 33, data.data(), size), 0);
+    EXPECT_EQ(owner.region[32], 0);
+    EXPECT_EQ(owner.region[33 + size], 0);
+
+    std::vector<char> back(size + 2, 0x5a);
+    ASSERT_EQ(run({{owner.name, back.data() + 1, remote(33), size}},
+                  TransferRequest::READ),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(back.data() + 1, data.data(), size), 0);
+    EXPECT_EQ(back.front(), 0x5a);
+    EXPECT_EQ(back.back(), 0x5a);
+
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.rounds, 16u);
+    // As many as this client's two slots allow, below the limit of four.
+    EXPECT_EQ(stats.peak_rounds_in_flight, 2u);
+    EXPECT_EQ(stats.relayed_ops, 2u);
+    EXPECT_EQ(stats.relayed_bytes, 2 * size);
+    EXPECT_EQ(owner.relay->stats().served_requests, 16u);
+    EXPECT_EQ(fallbacks, 0);
+}
+
+TEST_F(DeviceRelayTest, OneRoundInFlightRunsTheRoundsInTurn) {
+    DeviceRelayOptions options;
+    options.max_rounds_in_flight = 1;
+    start(options);
+    const size_t size = 4 * kSlot;
+    auto data = pattern(size, 82);
+    owner.staging->close();
+    auto put =
+        requester.relay->submit({{owner.name, data.data(), remote(0), size}},
+                                TransferRequest::WRITE, countingFallback());
+    ASSERT_TRUE(put);
+    // A free slot is not enough: the next round waits for this one.
+    EXPECT_TRUE(owner.staging->waitForCopies(1));
+    EXPECT_FALSE(
+        owner.staging->waitForCopies(2, std::chrono::milliseconds(300)));
+    owner.staging->open();
+    ASSERT_EQ(TransferFuture(put).get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), size), 0);
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.rounds, 4u);
+    EXPECT_EQ(stats.peak_rounds_in_flight, 1u);
+}
+
+// Two transfers of one operation that write the same bytes keep their
+// order, as they would on the transfer engine: the last one wins.
+TEST_F(DeviceRelayTest, TransfersWritingTheSameBytesRunInOrder) {
+    start();
+    auto first = pattern(kSlot, 83), second = pattern(kSlot, 84);
+    ASSERT_EQ(run({{owner.name, first.data(), remote(0), kSlot},
+                   {owner.name, second.data(), remote(0), kSlot}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, second.data(), kSlot), 0);
+    std::vector<char> back(kSlot);
+    ASSERT_EQ(run({{owner.name, back.data(), remote(0), kSlot},
+                   {owner.name, back.data(), remote(kSlot), kSlot}},
+                  TransferRequest::READ),
+              ErrorCode::OK);
+    // The second read wins too: the bytes after the first slot are zero.
+    EXPECT_EQ(back, std::vector<char>(kSlot, 0));
+    EXPECT_EQ(requester.relay->stats().peak_rounds_in_flight, 1u);
     EXPECT_EQ(fallbacks, 0);
 }
 
@@ -1013,7 +1106,10 @@ TEST_F(DeviceRelaySubmitterTest, RejectedTransferFinishesOnTheEngine) {
     ASSERT_EQ(put->get(), ErrorCode::OK);
     EXPECT_EQ(std::memcmp(owner.region + 4096, data.data(), data.size()), 0);
     EXPECT_EQ(requester.relay->stats().fallback_ops, 1u);
-    EXPECT_EQ(owner.relay->stats().rejected_requests, 1u);
+    // Both rounds may have been on their way before the first was refused.
+    const uint64_t rejected = owner.relay->stats().rejected_requests;
+    EXPECT_GE(rejected, 1u);
+    EXPECT_LE(rejected, 2u);
 
     // With the peer set aside, the next transfer goes straight to the engine.
     std::vector<char> back(data.size());
@@ -1024,7 +1120,7 @@ TEST_F(DeviceRelaySubmitterTest, RejectedTransferFinishesOnTheEngine) {
     EXPECT_EQ(get->strategy(), TransferStrategy::TRANSFER_ENGINE);
     ASSERT_EQ(get->get(), ErrorCode::OK);
     EXPECT_EQ(back, data);
-    EXPECT_EQ(owner.relay->stats().rejected_requests, 1u);
+    EXPECT_EQ(owner.relay->stats().rejected_requests, rejected);
 }
 
 // Tiered placement spreads the replicas of one batch: this client's own
@@ -1238,11 +1334,17 @@ TEST(DeviceRelayConfigTest, ReadsTheEnvironment) {
 }
 
 constexpr const char* kRelayVariables[] = {
-    "MC_STORE_DEVICE_RELAY_SIZE_MB",      "MC_STORE_DEVICE_RELAY_SLOT_MB",
-    "MC_STORE_DEVICE_RELAY_DEVICES",      "MC_STORE_DEVICE_RELAY_SAME_HOST",
-    "MC_STORE_DEVICE_RELAY_MIN_BYTES",    "MC_STORE_DEVICE_RELAY_DEVICE_SOURCE",
-    "MC_STORE_DEVICE_RELAY_STRICT",       "MC_STORE_DEVICE_RELAY_PORT",
-    "MC_STORE_DEVICE_RELAY_HOST_STAGING", "MC_STORE_DEVICE_RELAY_SIM_DEVICE",
+    "MC_STORE_DEVICE_RELAY_SIZE_MB",
+    "MC_STORE_DEVICE_RELAY_SLOT_MB",
+    "MC_STORE_DEVICE_RELAY_DEVICES",
+    "MC_STORE_DEVICE_RELAY_SAME_HOST",
+    "MC_STORE_DEVICE_RELAY_MIN_BYTES",
+    "MC_STORE_DEVICE_RELAY_DEVICE_SOURCE",
+    "MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT",
+    "MC_STORE_DEVICE_RELAY_STRICT",
+    "MC_STORE_DEVICE_RELAY_PORT",
+    "MC_STORE_DEVICE_RELAY_HOST_STAGING",
+    "MC_STORE_DEVICE_RELAY_SIM_DEVICE",
     "MC_STORE_DEVICE_RELAY_PEERS"};
 
 TEST(DeviceRelayConfigTest, StrictOutlivesARelayLeftOff) {
@@ -1330,6 +1432,27 @@ TEST(DeviceRelayConfigTest, ReadsDeviceSourcePortAndTheTestMode) {
         setenv(name, good.c_str(), 1);
     }
     EXPECT_EQ(DeviceRelayConfig::FromEnvironment().staging_bytes, 64ull << 20);
+    for (const char* name : kRelayVariables) unsetenv(name);
+}
+
+TEST(DeviceRelayConfigTest, ReadsRoundsInFlight) {
+    for (const char* name : kRelayVariables) unsetenv(name);
+    setenv("MC_STORE_DEVICE_RELAY_SIZE_MB", "64", 1);
+    EXPECT_EQ(DeviceRelayConfig::FromEnvironment().rounds_in_flight, 4u);
+    setenv("MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT", "1", 1);
+    EXPECT_EQ(DeviceRelayConfig::FromEnvironment().rounds_in_flight, 1u);
+    setenv("MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT", "64", 1);
+    auto config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_EQ(config.rounds_in_flight, 64u);
+    EXPECT_EQ(config.staging_bytes, 64ull << 20);
+    // Zero rounds, or more than 64, turn the relay off; strictness stays.
+    setenv("MC_STORE_DEVICE_RELAY_STRICT", "1", 1);
+    for (const char* bad : {"0", "65"}) {
+        setenv("MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT", bad, 1);
+        config = DeviceRelayConfig::FromEnvironment();
+        EXPECT_EQ(config.staging_bytes, 0u) << bad;
+        EXPECT_TRUE(config.strict) << bad;
+    }
     for (const char* name : kRelayVariables) unsetenv(name);
 }
 

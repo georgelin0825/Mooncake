@@ -447,7 +447,8 @@ class DeviceRelay::Impl {
             workers_.emplace_back([this] { workerLoop(); });
         LOG(INFO) << "Device relay serving at " << endpoint_ << " with "
                   << outbound + inbound << " slots of " << options_.slot_bytes
-                  << " bytes on " << stagings_.size() << " device(s)";
+                  << " bytes on " << stagings_.size() << " device(s), up to "
+                  << roundsInFlight() << " rounds of an operation at once";
         return true;
     }
 
@@ -481,6 +482,10 @@ class DeviceRelay::Impl {
                       << " requests / " << s.served_bytes << " bytes, rejected "
                       << s.rejected_requests << "; retired " << s.retired_slots
                       << " slots; bytes by device:" << devices;
+            LOG(INFO) << "Device relay rounds: " << s.rounds << " run, at most "
+                      << s.peak_rounds_in_flight
+                      << " of one operation at once (limit " << roundsInFlight()
+                      << ")";
         }
     }
 
@@ -593,6 +598,8 @@ class DeviceRelay::Impl {
         s.rejected_requests = rejected_requests_.load();
         s.retired_slots = retired_slots_.load();
         s.device_source_ops = device_source_ops_.load();
+        s.rounds = rounds_.load();
+        s.peak_rounds_in_flight = peak_rounds_in_flight_.load();
         auto refused = [this](Refusal reason) {
             return refused_[static_cast<size_t>(reason)].load();
         };
@@ -700,12 +707,48 @@ class DeviceRelay::Impl {
         static_cast<size_t>(Refusal::kOther) + 1;
     static constexpr int64_t kRefusalLogIntervalMs = 10000;
 
+    // In order of severity: an operation's outcome is the worst of its
+    // rounds'.
     enum class Outcome {
         kDone,
         // Nothing of the relay is left running: the engine can redo it.
         kRedo,
         // The peer may still act on the request.
         kUnknown,
+    };
+
+    // `length` bytes at `offset` in a round's slot, between local memory
+    // and host memory of the peer.
+    struct RoundPiece {
+        uint64_t offset;
+        uint64_t local;
+        uint64_t remote;
+        uint64_t length;
+    };
+
+    // What fits one slot, for one peer.
+    struct Round {
+        // The operation's first transfer in the round: the peer, and the
+        // device its local buffer is on.
+        size_t transfer = 0;
+        std::vector<RoundPiece> pieces;
+        uint64_t bytes = 0;
+    };
+
+    // An operation under way. Its rounds run on any worker, at most `bound`
+    // at once; it ends once none is running and either all of them are
+    // done or one is not, after which no other starts.
+    struct Job {
+        Operation op;
+        std::vector<Round> rounds;
+        // The device each local buffer is on, -1 for host memory.
+        std::vector<int32_t> devices;
+        bool device_source = false;
+        size_t bound = 1;
+        size_t next = 0;
+        size_t running = 0;
+        Outcome outcome = Outcome::kDone;
+        uint64_t bytes = 0;
     };
 
     using Clients =
@@ -1043,125 +1086,235 @@ class DeviceRelay::Impl {
         return it->second;
     }
 
-    Outcome relay(const Operation& op, Clients& clients, uint64_t& bytes,
-                  bool& device_source) {
-        // The device each local buffer is on, -1 for host memory.
-        std::vector<int32_t> devices(op.transfers.size(), -1);
+    size_t roundsInFlight() const {
+        return std::max<size_t>(1, options_.max_rounds_in_flight);
+    }
+
+    // Whether two transfers of an operation write the same bytes: the
+    // peer's host memory for a write, local memory for a read. Their rounds
+    // then run in order, so that the last write wins as it would on the
+    // transfer engine.
+    static bool writesOverlap(const std::vector<DeviceRelayTransfer>& transfers,
+                              bool write) {
+        struct Span {
+            std::string_view endpoint;
+            uint64_t begin;
+            uint64_t end;
+        };
+        std::vector<Span> spans;
+        spans.reserve(transfers.size());
+        for (const auto& transfer : transfers) {
+            if (transfer.length == 0) continue;
+            const uint64_t begin =
+                write ? transfer.remote
+                      : reinterpret_cast<uint64_t>(transfer.local);
+            spans.push_back({write ? std::string_view(transfer.endpoint)
+                                   : std::string_view(),
+                             begin, begin + transfer.length});
+        }
+        std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+            return a.endpoint != b.endpoint ? a.endpoint < b.endpoint
+                                            : a.begin < b.begin;
+        });
+        for (size_t i = 1; i < spans.size(); ++i) {
+            if (spans[i].endpoint == spans[i - 1].endpoint &&
+                spans[i].begin < spans[i - 1].end)
+                return true;
+            // The furthest end so far, for the next span to clear.
+            if (spans[i].endpoint == spans[i - 1].endpoint)
+                spans[i].end = std::max(spans[i].end, spans[i - 1].end);
+        }
+        return false;
+    }
+
+    // Cuts an operation into rounds: what fits one slot, for one peer.
+    std::shared_ptr<Job> plan(Operation op) {
+        auto job = std::make_shared<Job>();
+        job->op = std::move(op);
+        const auto& transfers = job->op.transfers;
+        job->devices.assign(transfers.size(), -1);
         if (options_.device_source) {
-            for (size_t i = 0; i < op.transfers.size(); ++i) {
-                devices[i] = stagings_.front()->deviceOf(op.transfers[i].local);
-                device_source = device_source || devices[i] >= 0;
+            for (size_t i = 0; i < transfers.size(); ++i) {
+                job->devices[i] =
+                    stagings_.front()->deviceOf(transfers[i].local);
+                job->device_source = job->device_source || job->devices[i] >= 0;
             }
         }
         size_t index = 0;
         uint64_t done = 0;
-        std::vector<Piece> pieces;
-        while (index < op.transfers.size()) {
-            const std::string& endpoint = op.transfers[index].endpoint;
-            const CachedPeer known = lookup(endpoint);
-            if (!relayable(known)) return Outcome::kRedo;
-            const Peer& peer = *known.peer;
-            // A slot for every round rather than for the transfer, so that
-            // one large transfer goes over all devices too; a device buffer
-            // keeps to its own device while it has a slot free.
-            const auto slot = outbound_.acquire(slotDevice(devices[index]));
-            if (!slot) return Outcome::kRedo;
-
-            // One round: what fits the slot, for one peer.
-            Request request{requester_,
-                            ++sequence_,
-                            op.write,
-                            segment_name_,
-                            reinterpret_cast<uint64_t>(slot->base),
-                            {}};
-            pieces.clear();
-            uint64_t used = 0;
-            while (index < op.transfers.size() && used < options_.slot_bytes &&
-                   op.transfers[index].endpoint == endpoint) {
-                const auto& transfer = op.transfers[index];
+        while (index < transfers.size()) {
+            const std::string& endpoint = transfers[index].endpoint;
+            Round round;
+            round.transfer = index;
+            while (index < transfers.size() &&
+                   round.bytes < options_.slot_bytes &&
+                   transfers[index].endpoint == endpoint) {
+                const auto& transfer = transfers[index];
                 const uint64_t take = std::min<uint64_t>(
-                    transfer.length - done, options_.slot_bytes - used);
+                    transfer.length - done, options_.slot_bytes - round.bytes);
                 if (take > 0) {
-                    request.ranges.push_back(
-                        {used, transfer.remote + done, take});
-                    pieces.push_back(
-                        {slot->base + used,
-                         reinterpret_cast<uint64_t>(transfer.local) + done, 0,
-                         take});
+                    round.pieces.push_back(
+                        {round.bytes,
+                         reinterpret_cast<uint64_t>(transfer.local) + done,
+                         transfer.remote + done, take});
                 }
-                used += take;
+                round.bytes += take;
                 done += take;
                 if (done == transfer.length) {
                     ++index;
                     done = 0;
                 }
             }
-            const Outcome outcome =
-                request.ranges.empty()
-                    ? Outcome::kDone
-                    : exchange(*slot, endpoint, peer, request, pieces, clients);
-            if (outcome == Outcome::kUnknown) {
-                // The peer could not be fenced and may still read or write
-                // the slot, so it stays out of use.
-                outbound_.retire();
-                ++retired_slots_;
-                LOG(ERROR) << "Device relay retired a staging slot on device "
-                           << stagings_[slot->device]->deviceId()
-                           << ": the outcome of a request is unknown";
-            } else {
-                outbound_.release(*slot);
-            }
-            if (outcome != Outcome::kDone) return outcome;
-            bytes += used;
-            device_bytes_[slot->device] += used;
+            if (!round.pieces.empty()) job->rounds.push_back(std::move(round));
         }
-        return Outcome::kDone;
+        job->bound =
+            writesOverlap(transfers, job->op.write) ? 1 : roundsInFlight();
+        return job;
     }
 
+    // One round: a slot, the staging copies and the peer's part. A slot for
+    // every round rather than for the operation, so that one large transfer
+    // goes over all devices too; a device buffer keeps to its own device
+    // while that has a slot free.
+    Outcome runRound(const Job& job, const Round& round, Clients& clients) {
+        const std::string& endpoint = job.op.transfers[round.transfer].endpoint;
+        const CachedPeer known = lookup(endpoint);
+        if (!relayable(known)) return Outcome::kRedo;
+        const auto slot =
+            outbound_.acquire(slotDevice(job.devices[round.transfer]));
+        if (!slot) return Outcome::kRedo;
+        Request request{requester_,
+                        ++sequence_,
+                        job.op.write,
+                        segment_name_,
+                        reinterpret_cast<uint64_t>(slot->base),
+                        {}};
+        std::vector<Piece> pieces;
+        request.ranges.reserve(round.pieces.size());
+        pieces.reserve(round.pieces.size());
+        for (const auto& piece : round.pieces) {
+            request.ranges.push_back(
+                {piece.offset, piece.remote, piece.length});
+            pieces.push_back(
+                {slot->base + piece.offset, piece.local, 0, piece.length});
+        }
+        const Outcome outcome =
+            exchange(*slot, endpoint, *known.peer, request, pieces, clients);
+        if (outcome == Outcome::kUnknown) {
+            // The peer could not be fenced and may still read or write the
+            // slot, so it stays out of use.
+            outbound_.retire();
+            ++retired_slots_;
+            LOG(ERROR) << "Device relay retired a staging slot on device "
+                       << stagings_[slot->device]->deviceId()
+                       << ": the outcome of a request is unknown";
+        } else {
+            outbound_.release(*slot);
+        }
+        if (outcome == Outcome::kDone)
+            device_bytes_[slot->device] += round.bytes;
+        return outcome;
+    }
+
+    // Completes an operation none of whose rounds is running any more.
+    void finish(Job& job) {
+        ErrorCode result = ErrorCode::TRANSFER_FAIL;
+        switch (job.outcome) {
+            case Outcome::kDone:
+                ++relayed_ops_;
+                relayed_bytes_ += job.bytes;
+                if (job.device_source) ++device_source_ops_;
+                result = ErrorCode::OK;
+                break;
+            case Outcome::kRedo:
+                if (options_.strict) {
+                    // The engine could take it over the network.
+                    ++failed_ops_;
+                    refuse(Refusal::kRelayFailed,
+                           job.op.transfers.empty()
+                               ? std::string()
+                               : job.op.transfers.front().endpoint);
+                    result = ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
+                } else if (job.op.fallback) {
+                    ++fallback_ops_;
+                    result = job.op.fallback();
+                } else {
+                    ++failed_ops_;
+                }
+                break;
+            case Outcome::kUnknown:
+                // Redoing it could race with the peer finishing late.
+                ++failed_ops_;
+                break;
+        }
+        job.op.state->set_completed(result);
+    }
+
+    // A round to run, of the oldest operation under way that may start one:
+    // operations finish in about the order they came. Under queue_mutex_.
+    std::pair<std::shared_ptr<Job>, size_t> takeRound() {
+        for (const auto& job : jobs_) {
+            if (job->outcome != Outcome::kDone ||
+                job->next == job->rounds.size() || job->running >= job->bound)
+                continue;
+            ++job->running;
+            if (job->running > peak_rounds_in_flight_.load())
+                peak_rounds_in_flight_ = job->running;
+            return {job, job->next++};
+        }
+        return {nullptr, 0};
+    }
+
+    // Workers run rounds of the operations under way, and start the next
+    // operation when none of those may start another round. They leave once
+    // stopping, with nothing queued or under way.
     void workerLoop() {
         Clients clients;
+        std::unique_lock<std::mutex> lock(queue_mutex_);
         while (true) {
-            Operation op;
-            {
-                std::unique_lock<std::mutex> lock(queue_mutex_);
-                queue_cv_.wait(lock,
-                               [this] { return stopping_ || !queue_.empty(); });
-                if (queue_.empty()) return;
-                op = std::move(queue_.front());
+            if (auto [job, index] = takeRound(); job) {
+                lock.unlock();
+                const Round& round = job->rounds[index];
+                const Outcome outcome = runRound(*job, round, clients);
+                ++rounds_;
+                lock.lock();
+                --job->running;
+                if (outcome == Outcome::kDone)
+                    job->bytes += round.bytes;
+                else if (outcome > job->outcome)
+                    job->outcome = outcome;
+                const bool ended =
+                    job->running == 0 && (job->outcome != Outcome::kDone ||
+                                          job->next == job->rounds.size());
+                if (ended) {
+                    std::erase(jobs_, job);
+                    lock.unlock();
+                    finish(*job);
+                    lock.lock();
+                }
+                // Another round may start, or the last one has ended.
+                queue_cv_.notify_all();
+                continue;
+            }
+            if (!queue_.empty()) {
+                Operation op = std::move(queue_.front());
                 queue_.pop_front();
+                lock.unlock();
+                // Not under the lock: finding the devices of the buffers can
+                // take a while.
+                auto job = plan(std::move(op));
+                if (job->rounds.empty()) {
+                    finish(*job);
+                    lock.lock();
+                    continue;
+                }
+                lock.lock();
+                jobs_.push_back(std::move(job));
+                queue_cv_.notify_all();
+                continue;
             }
-            uint64_t bytes = 0;
-            bool device_source = false;
-            ErrorCode result = ErrorCode::TRANSFER_FAIL;
-            switch (relay(op, clients, bytes, device_source)) {
-                case Outcome::kDone:
-                    ++relayed_ops_;
-                    relayed_bytes_ += bytes;
-                    if (device_source) ++device_source_ops_;
-                    result = ErrorCode::OK;
-                    break;
-                case Outcome::kRedo:
-                    if (options_.strict) {
-                        // The engine could take it over the network.
-                        ++failed_ops_;
-                        refuse(Refusal::kRelayFailed,
-                               op.transfers.empty()
-                                   ? std::string()
-                                   : op.transfers.front().endpoint);
-                        result = ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
-                    } else if (op.fallback) {
-                        ++fallback_ops_;
-                        result = op.fallback();
-                    } else {
-                        ++failed_ops_;
-                    }
-                    break;
-                case Outcome::kUnknown:
-                    // Redoing it could race with the peer finishing late.
-                    ++failed_ops_;
-                    break;
-            }
-            op.state->set_completed(result);
+            if (stopping_ && jobs_.empty()) return;
+            queue_cv_.wait(lock);
         }
     }
 
@@ -1196,6 +1349,8 @@ class DeviceRelay::Impl {
     std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
     std::deque<Operation> queue_;
+    // Operations whose rounds are running, oldest first.
+    std::deque<std::shared_ptr<Job>> jobs_;
     bool stopping_ = true;
     std::vector<std::thread> workers_;
 
@@ -1212,6 +1367,8 @@ class DeviceRelay::Impl {
     std::atomic<uint64_t> rejected_requests_{0};
     std::atomic<uint64_t> retired_slots_{0};
     std::atomic<uint64_t> device_source_ops_{0};
+    std::atomic<uint64_t> rounds_{0};
+    std::atomic<uint64_t> peak_rounds_in_flight_{0};
     std::array<std::atomic<uint64_t>, kRefusals> refused_{};
     // When a refusal was last logged, by reason; 0 for never.
     std::array<std::atomic<int64_t>, kRefusals> last_refusal_log_ms_{};
