@@ -63,7 +63,13 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
                 kind = hipMemcpyDefault;
                 break;
         }
-        return hipMemcpy(dst, src, size, kind) == hipSuccess;
+        if (hipMemcpy(dst, src, size, kind) != hipSuccess) return false;
+        // hipMemcpy can return before the copy has finished: a device-to-device
+        // copy is asynchronous with respect to the host, and so is the DMA of a
+        // copy from pageable host memory. Callers reuse or hand off the
+        // memory as soon as Copy returns (the device relay's staging slots,
+        // the local copy path), so wait for it here.
+        return hipStreamSynchronize(nullptr) == hipSuccess;
     }
 
     PinnedHostBuffer AllocatePinnedHost(size_t size) const override {
