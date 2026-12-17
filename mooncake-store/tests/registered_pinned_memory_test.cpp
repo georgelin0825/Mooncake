@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 
 #include <gtest/gtest.h>
@@ -44,6 +45,7 @@ class ScopedEnvVar {
 class RegisteredPinnedMemoryConfigTest : public ::testing::Test {
    protected:
     ScopedEnvVar max_bytes{"MC_STORE_PIN_MEMORY_MAX_BYTES"};
+    ScopedEnvVar relay_mb{"MC_STORE_DEVICE_RELAY_SIZE_MB"};
 };
 
 TEST_F(RegisteredPinnedMemoryConfigTest, UnsetAndEmptyDisableWithoutWarning) {
@@ -62,6 +64,25 @@ TEST_F(RegisteredPinnedMemoryConfigTest, ReadsZeroAndPositiveByteLimits) {
     EXPECT_EQ(RegisteredPinnedMemoryConfig::FromEnvironment().max_bytes, 0);
 
     max_bytes.Set(" 4096\t");
+    EXPECT_EQ(RegisteredPinnedMemoryConfig::FromEnvironment().max_bytes, 4096);
+}
+
+TEST_F(RegisteredPinnedMemoryConfigTest, DeviceRelayDefaultFollowsBuild) {
+    relay_mb.Set("0");
+    EXPECT_EQ(RegisteredPinnedMemoryConfig::FromEnvironment().max_bytes, 0);
+
+    relay_mb.Set("256");
+#if defined(USE_HIP) && !defined(USE_CUDA)
+    EXPECT_EQ(RegisteredPinnedMemoryConfig::FromEnvironment().max_bytes,
+              std::numeric_limits<uint64_t>::max());
+#else
+    EXPECT_EQ(RegisteredPinnedMemoryConfig::FromEnvironment().max_bytes, 0);
+#endif
+
+    // An explicit limit, including 0, wins over the relay default.
+    max_bytes.Set("0");
+    EXPECT_EQ(RegisteredPinnedMemoryConfig::FromEnvironment().max_bytes, 0);
+    max_bytes.Set("4096");
     EXPECT_EQ(RegisteredPinnedMemoryConfig::FromEnvironment().max_bytes, 4096);
 }
 

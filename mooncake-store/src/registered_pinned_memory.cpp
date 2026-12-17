@@ -6,13 +6,15 @@
 
 #if defined(USE_CUDA)
 #include <cuda_runtime_api.h>
+#elif defined(USE_HIP)
+#include <hip/hip_runtime_api.h>
 #endif
 
 namespace mooncake {
 namespace {
 
 void LogPinSkip(const std::string& owner, const char* reason, size_t size) {
-    LOG(WARNING) << "Skip cudaHostRegister for " << owner << ": " << reason
+    LOG(WARNING) << "Skip host register for " << owner << ": " << reason
                  << ", size=" << size;
 }
 
@@ -40,11 +42,41 @@ RegisteredPinnedMemoryManager::UnregisterResult UnregisterPinnedRegionWithCuda(
     return RegisteredPinnedMemoryManager::UnregisterResult::kError;
 }
 
+#elif defined(USE_HIP)
+// The HIP runtime's page-locking of an existing range. A copy between it and
+// device memory then runs as DMA without a bounce through driver buffers;
+// the device relay's slot <-> DRAM copies on a Store owner need that to move
+// more than a few GB/s.
+bool RegisterPinnedRegionWithHip(void* addr, size_t size,
+                                 std::string* error_message) {
+    hipError_t err = hipHostRegister(addr, size, hipHostRegisterPortable);
+    if (err == hipSuccess) return true;
+    if (error_message) *error_message = hipGetErrorString(err);
+    (void)hipGetLastError();
+    return false;
+}
+
+RegisteredPinnedMemoryManager::UnregisterResult UnregisterPinnedRegionWithHip(
+    void* addr, std::string* error_message) {
+    hipError_t err = hipHostUnregister(addr);
+    if (err == hipSuccess) {
+        return RegisteredPinnedMemoryManager::UnregisterResult::kSuccess;
+    }
+    if (error_message) *error_message = hipGetErrorString(err);
+    (void)hipGetLastError();
+    if (err == hipErrorDeinitialized) {
+        return RegisteredPinnedMemoryManager::UnregisterResult::
+            kRuntimeUnloading;
+    }
+    return RegisteredPinnedMemoryManager::UnregisterResult::kError;
+}
 #endif
 
 RegisteredPinnedMemoryManager::PinOps DefaultPinOps() {
 #if defined(USE_CUDA)
     return {RegisterPinnedRegionWithCuda, UnregisterPinnedRegionWithCuda};
+#elif defined(USE_HIP)
+    return {RegisterPinnedRegionWithHip, UnregisterPinnedRegionWithHip};
 #else
     return {};
 #endif
@@ -75,14 +107,14 @@ RegisteredPinnedMemoryManager::RegisteredPinnedMemoryManager()
 RegisteredPinnedMemoryManager::RegisteredPinnedMemoryManager(
     RegisteredPinnedMemoryConfig config, PinOps pin_ops)
     : limit_bytes_(config.max_bytes), pin_ops_(pin_ops) {
-#if defined(USE_CUDA)
+#if defined(USE_CUDA) || defined(USE_HIP)
     LOG(INFO) << "Store segment pinned memory is "
               << (limit_bytes_ != 0 ? "enabled" : "disabled")
               << ", max_bytes=" << limit_bytes_;
 #else
     if (limit_bytes_ != 0) {
         LOG(INFO) << "Store segment pinning requested but this build has no "
-                     "CUDA runtime support";
+                     "CUDA or HIP runtime support";
     }
 #endif
 }
@@ -122,7 +154,7 @@ std::shared_ptr<RegisteredPinnedRegion> RegisteredPinnedMemoryManager::try_pin(
         }
 
         if (size > limit_bytes_ || pinned_bytes_ > limit_bytes_ - size) {
-            LOG(WARNING) << "Skip cudaHostRegister for " << owner
+            LOG(WARNING) << "Skip host register for " << owner
                          << ": quota exceeded, requested=" << size
                          << ", pinned=" << pinned_bytes_
                          << ", limit=" << limit_bytes_;
@@ -146,7 +178,7 @@ std::shared_ptr<RegisteredPinnedRegion> RegisteredPinnedMemoryManager::try_pin(
             std::lock_guard<std::mutex> lock(mutex_);
             remove_inactive_region_locked(addr, size);
         }
-        LOG(WARNING) << "cudaHostRegister failed for " << owner
+        LOG(WARNING) << "Host register failed for " << owner
                      << ", size=" << size << ", error=" << error_message
                      << ". Continue with pageable host memory.";
         return nullptr;
@@ -164,7 +196,7 @@ std::shared_ptr<RegisteredPinnedRegion> RegisteredPinnedMemoryManager::try_pin(
         }
     }
 
-    LOG(INFO) << "cudaHostRegister succeeded for " << owner << ", size=" << size
+    LOG(INFO) << "Host register succeeded for " << owner << ", size=" << size
               << ", pinned=" << pinned_bytes << ", limit=" << limit_bytes_;
     return region;
 }
@@ -191,11 +223,11 @@ bool RegisteredPinnedMemoryManager::release(RegisteredPinnedRegion* region) {
         pin_ops_.unregister_region(region->addr_, &error_message);
     if (unregister_result != UnregisterResult::kSuccess) {
         if (unregister_result == UnregisterResult::kRuntimeUnloading) {
-            LOG(WARNING) << "Skip cudaHostUnregister because CUDA runtime "
+            LOG(WARNING) << "Skip host unregister because the GPU runtime "
                             "is unloading, size="
                          << region->size_;
         } else {
-            LOG(ERROR) << "cudaHostUnregister failed, size=" << region->size_
+            LOG(ERROR) << "Host unregister failed, size=" << region->size_
                        << ", error=" << error_message
                        << ". Keep the range reserved; backing memory must not "
                           "be freed.";

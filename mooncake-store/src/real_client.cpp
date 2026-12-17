@@ -115,7 +115,8 @@ size_t GetNextSegmentSize(size_t remaining,
 
 bool IsHostStoreSegmentProtocol(const std::string &protocol) {
     return protocol.empty() || protocol == "tcp" || protocol == "rdma" ||
-           protocol == "efa" || protocol == "cxi" || protocol == "rpc_only";
+           protocol == "efa" || protocol == "cxi" || protocol == "rpc_only" ||
+           protocol == "hip";
 }
 
 #ifdef USE_ASCEND_DIRECT
