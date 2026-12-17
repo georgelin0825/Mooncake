@@ -741,11 +741,24 @@ void NofWorkerPool::workerThread(int work_idx) {
 // MemcpyWorkerPool Implementation
 // ============================================================================
 // A CPU memcpy is bound by memory bandwidth, so one worker thread is the
-// default. A device copy (hipMemcpy / cudaMemcpy) runs on the GPU's DMA
-// engines, where a second thread lets a put and a get of one client overlap:
-// MC_STORE_MEMCPY_WORKERS raises the count.
-constexpr int kDefaultMemcpyWorkers = 1;
+// default. A device copy (hipMemcpy) runs on the GPU's DMA engines, where a
+// second thread lets a put and a get of one client overlap: two workers are
+// the default with a HIP device. MC_STORE_MEMCPY_WORKERS sets the count.
 constexpr int kMaxMemcpyWorkers = 16;
+
+int DefaultMemcpyWorkers(bool hip_device) { return hip_device ? 2 : 1; }
+
+bool LocalMemcpyByDefault(bool tcp_only, bool hip_transport) {
+    return tcp_only || hip_transport;
+}
+
+namespace {
+bool HipDevicePresent() {
+    const auto* hip = device::GetAcceleratorRegistry().GetDevice(
+        device::AcceleratorVendor::kHip);
+    return hip && hip->Available(true);
+}
+}  // namespace
 
 int MemcpyWorkerCount(int default_workers) {
     const std::string raw = Environ::ReadOr(
@@ -763,7 +776,8 @@ int MemcpyWorkerCount(int default_workers) {
 }
 
 MemcpyWorkerPool::MemcpyWorkerPool() : shutdown_(false) {
-    const int num_workers = MemcpyWorkerCount(kDefaultMemcpyWorkers);
+    const int num_workers =
+        MemcpyWorkerCount(DefaultMemcpyWorkers(HipDevicePresent()));
     VLOG(1) << "Creating MemcpyWorkerPool with " << num_workers << " workers";
 
     // Start worker threads
@@ -1203,18 +1217,25 @@ TransferSubmitter::TransferSubmitter(
       local_hostname_(local_hostname),
       transfer_metric_(transfer_metric) {
     // Read MC_STORE_MEMCPY environment variable.
-    // When not set, auto-detect based on transport type:
+    // When not set, auto-detect based on transport type
+    // (LocalMemcpyByDefault):
     //   - TCP-only environment: enable memcpy (avoids TCP loopback overhead)
+    //   - HIP transport installed: enable memcpy (an in-process copy runs on
+    //     the GPU's copy engines without the engine's batch path)
     //   - RDMA/other transports: disable memcpy (RDMA is more efficient)
     const auto config = TransferSubmitterConfig::FromEnvironment();
     if (config.memcpy_enabled_override.has_value()) {
         memcpy_enabled_ = *config.memcpy_enabled_override;
     } else {
-        memcpy_enabled_ = engine_.isTcpOnly();
+        const bool tcp_only = engine_.isTcpOnly();
+        const bool hip_transport = engine_.getTransport("hip") != nullptr;
+        memcpy_enabled_ = LocalMemcpyByDefault(tcp_only, hip_transport);
         LOG(INFO) << "MC_STORE_MEMCPY not set, auto-detected: "
-                  << (memcpy_enabled_ ? "TCP-only environment, memcpy enabled"
-                                      : "non-TCP transport available, memcpy "
-                                        "disabled");
+                  << (tcp_only ? "TCP-only environment, memcpy enabled"
+                      : hip_transport
+                          ? "HIP transport installed, memcpy enabled "
+                            "(MC_STORE_MEMCPY=0 turns it off)"
+                          : "non-TCP transport available, memcpy disabled");
     }
 
     if (nof_initiator_) {

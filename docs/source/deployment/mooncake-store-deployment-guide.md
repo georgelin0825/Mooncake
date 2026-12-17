@@ -1629,7 +1629,8 @@ Do not run binaries from before and after checksum support was introduced in the
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MC_STORE_MEMCPY` | auto | Prefer local memcpy when source/destination are on the same client. When unset, auto-detected by transport: **enabled** in a TCP-only environment, **disabled** when an RDMA/other transport is available. Accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` to override |
+| `MC_STORE_MEMCPY` | auto | Prefer local memcpy when source/destination are on the same client. When unset, auto-detected by transport: **enabled** in a TCP-only environment and when the HIP transport is installed (the copy then runs on the GPU's copy engines), **disabled** when an RDMA/other transport is available without HIP. Accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` to override |
+| `MC_STORE_MEMCPY_WORKERS` | `2` with a HIP device, else `1` | Threads of the local memcpy path (1-16). A device copy runs on the GPU's DMA engines, so a second thread lets copies of one client overlap; a CPU memcpy is bound by memory bandwidth |
 | `MC_STORE_CLIENT_SETUP_RETRIES` | `20` | Number of times to retry client registration on failure |
 | `MC_CXL_DEV_SIZE` | unset | CXL device size in raw bytes for client-side allocation. **Required when `protocol="cxl"`** — the client aborts at startup if it is missing |
 

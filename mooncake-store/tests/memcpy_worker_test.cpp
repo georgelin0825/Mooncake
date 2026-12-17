@@ -56,6 +56,29 @@ TEST(MemcpyWorkerCountTest, ReadsTheEnvironment) {
     unsetenv("MC_STORE_MEMCPY_WORKERS");
 }
 
+TEST(MemcpyWorkerCountTest, TwoWorkersByDefaultWithAHipDevice) {
+    EXPECT_EQ(DefaultMemcpyWorkers(/*hip_device=*/true), 2);
+    EXPECT_EQ(DefaultMemcpyWorkers(/*hip_device=*/false), 1);
+    unsetenv("MC_STORE_MEMCPY_WORKERS");
+    EXPECT_EQ(MemcpyWorkerCount(DefaultMemcpyWorkers(true)), 2);
+    // The environment still decides.
+    setenv("MC_STORE_MEMCPY_WORKERS", "1", 1);
+    EXPECT_EQ(MemcpyWorkerCount(DefaultMemcpyWorkers(true)), 1);
+    unsetenv("MC_STORE_MEMCPY_WORKERS");
+}
+
+TEST(LocalMemcpyDefaultTest, OnWithTcpOnlyOrTheHipTransport) {
+    EXPECT_TRUE(LocalMemcpyByDefault(/*tcp_only=*/true,
+                                     /*hip_transport=*/false));
+    EXPECT_TRUE(LocalMemcpyByDefault(/*tcp_only=*/false,
+                                     /*hip_transport=*/true));
+    EXPECT_TRUE(LocalMemcpyByDefault(/*tcp_only=*/true,
+                                     /*hip_transport=*/true));
+    // RDMA (or another transport) without HIP keeps the engine.
+    EXPECT_FALSE(LocalMemcpyByDefault(/*tcp_only=*/false,
+                                      /*hip_transport=*/false));
+}
+
 constexpr size_t kPiece = 4096;
 constexpr size_t kArena = 16 * kPiece;
 

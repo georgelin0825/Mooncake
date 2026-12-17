@@ -428,6 +428,19 @@ struct MemcpyTask {
 // `default_workers` when it is unset or cannot be read.
 int MemcpyWorkerCount(int default_workers);
 
+// The worker count when MC_STORE_MEMCPY_WORKERS is unset: 2 with a HIP
+// device, whose copies run on its DMA engines, so that a second thread lets
+// copies of one client overlap; 1 otherwise, where a CPU memcpy is bound by
+// memory bandwidth.
+int DefaultMemcpyWorkers(bool hip_device);
+
+// Whether the in-process copy (LOCAL_MEMCPY) serves a replica in this
+// process's own segment when MC_STORE_MEMCPY is unset: on when the engine
+// is TCP only, where its own path is TCP loopback, and on when it has the
+// HIP transport, where the in-process copy is the GPU's copy engine without
+// the engine's batch path; off otherwise (RDMA loopback is kept).
+bool LocalMemcpyByDefault(bool tcp_only, bool hip_transport);
+
 /**
  * @brief Thread pool for asynchronous memcpy operations
  *
