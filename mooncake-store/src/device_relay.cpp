@@ -216,28 +216,40 @@ bool deviceLinked(const TransferMetadata::SegmentDesc& peer,
 #endif
 }
 
+// Tests only: host memory standing in for device memory.
 class HostRelayStaging final : public DeviceRelayStaging {
    public:
-    HostRelayStaging(int32_t device_id, void* base, size_t size)
-        : device_id_(device_id), base_(base), size_(size) {}
+    HostRelayStaging(int32_t device_id, void* base, size_t size,
+                     std::optional<int32_t> simulated_device)
+        : device_id_(device_id),
+          base_(base),
+          size_(size),
+          simulated_device_(simulated_device) {}
     ~HostRelayStaging() override { std::free(base_); }
     int32_t deviceId() const override { return device_id_; }
     void* base() const override { return base_; }
     size_t size() const override { return size_; }
-    bool copyIn(void* staging, const void* host, size_t length) override {
-        std::memcpy(staging, host, length);
+    bool copyIn(void* staging, const void* local, size_t length) override {
+        std::memcpy(staging, local, length);
         return true;
     }
-    bool copyOut(void* host, const void* staging, size_t length) override {
-        std::memcpy(host, staging, length);
+    bool copyOut(void* local, const void* staging, size_t length) override {
+        std::memcpy(local, staging, length);
         return true;
     }
-    bool isHostMemory(const void*) const override { return true; }
+    bool isHostMemory(const void*) const override { return !simulated_device_; }
+    bool isDeviceMemory(const void*) const override {
+        return simulated_device_.has_value();
+    }
+    int32_t deviceOf(const void*) const override {
+        return simulated_device_.value_or(-1);
+    }
 
    private:
     int32_t device_id_;
     void* base_;
     size_t size_;
+    std::optional<int32_t> simulated_device_;
 };
 
 #if defined(USE_HIP)
@@ -292,11 +304,12 @@ class HipRelayStaging final : public DeviceRelayStaging {
 
 }  // namespace
 
-std::unique_ptr<DeviceRelayStaging> MakeHostRelayStaging(size_t bytes,
-                                                         int32_t device_id) {
+std::unique_ptr<DeviceRelayStaging> MakeHostRelayStaging(
+    size_t bytes, int32_t device_id, std::optional<int32_t> simulated_device) {
     void* base = nullptr;
     if (bytes == 0 || posix_memalign(&base, 4096, bytes) != 0) return nullptr;
-    return std::make_unique<HostRelayStaging>(device_id, base, bytes);
+    return std::make_unique<HostRelayStaging>(device_id, base, bytes,
+                                              simulated_device);
 }
 
 std::vector<std::unique_ptr<DeviceRelayStaging>> MakeAcceleratorRelayStagings(
@@ -799,8 +812,8 @@ class DeviceRelay::Impl {
                 return {false, "bad staging offset"};
         }
         // The middle hop runs from here, so this side needs the device link
-        // to the requester as well.
-        if (!relayable(lookup(request.segment)))
+        // to the requester as well. Host staging (tests only) has none.
+        if (!options_.host_staging && !relayable(lookup(request.segment)))
             return {false, "no device link to " + request.segment};
         const SegmentHandle segment = engine_->openSegment(request.segment);
         if (segment == static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT))
@@ -896,7 +909,18 @@ class DeviceRelay::Impl {
             peer.rpc_endpoint =
                 buffer.name.substr(kDeviceRelayLocationPrefix.size());
         }
-        if (unlinked) peer.rpc_endpoint.clear();
+        if (unlinked) {
+            peer.rpc_endpoint.clear();
+            return peer;
+        }
+        // Host staging (tests only) is a host buffer like any other, which
+        // names no relay: the configuration does.
+        if (peer.rpc_endpoint.empty() && options_.host_staging) {
+            auto it = options_.peers.find(endpoint);
+            if (it == options_.peers.end())
+                it = options_.peers.find(std::string(hostOf(endpoint)));
+            if (it != options_.peers.end()) peer.rpc_endpoint = it->second;
+        }
         return peer;
     }
 

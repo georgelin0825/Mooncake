@@ -1266,6 +1266,17 @@ void Client::InitDeviceRelay() {
     if (config.staging_bytes == 0) {
         // Strict, with the relay off: nothing is staged, and host memory of
         // other hosts is out of reach.
+    } else if (config.host_staging_devices > 0) {
+        // Tests only: host memory stands in for device memory and the
+        // middle hop takes whatever transport there is.
+        LOG(WARNING) << "Device relay stages in host memory on "
+                     << config.host_staging_devices
+                     << " simulated device(s): a test mode, not for traffic";
+        for (size_t i = 0; i < config.host_staging_devices; ++i) {
+            stagings.push_back(store::MakeHostRelayStaging(
+                config.staging_bytes, static_cast<int32_t>(i),
+                config.simulated_device));
+        }
     } else if (!HasClassicTransport("hip")) {
         // The relay rides on the device transport between two accelerators.
         LOG(WARNING) << "Device relay needs the hip transport (protocol=\""
@@ -1287,12 +1298,16 @@ void Client::InitDeviceRelay() {
     options.min_bytes = config.min_bytes;
     options.device_source = config.device_source;
     options.strict = config.strict;
+    options.host_staging = config.host_staging_devices > 0;
+    options.peers = config.peers;
     auto relay = std::make_shared<store::DeviceRelay>(
         transfer_engine_, std::move(stagings), options, GetSegmentEndpoint());
     const bool started =
         config.staging_bytes > 0 &&
-        relay->start("0.0.0.0", getHostNameWithoutPort(
-                                    transfer_engine_->getLocalIpAndPort()));
+        relay->start(
+            "0.0.0.0",
+            getHostNameWithoutPort(transfer_engine_->getLocalIpAndPort()),
+            config.port);
     if (!started) {
         if (!config.strict) return;
         // Kept unstarted: it still refuses what only it could carry.

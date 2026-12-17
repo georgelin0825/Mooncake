@@ -296,6 +296,15 @@ struct DeviceRelayEnvironmentVariables {
     // Host memory of another host goes through the relay or fails: never
     // through the transfer engine, which could take the network.
     MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_STRICT);
+    // Port of the relay service; unset or 0 takes a free one.
+    MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_PORT);
+    // Tests only: stage in host memory on this many simulated devices.
+    MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_HOST_STAGING);
+    // Tests only, with host staging: every buffer counts as memory of this
+    // device.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_DEVICE_RELAY_SIM_DEVICE);
+    // Tests only, with host staging: "<segment or host>=<host>:<port>,...".
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_DEVICE_RELAY_PEERS);
 };
 
 struct DeviceSegmentEnvironmentVariables {

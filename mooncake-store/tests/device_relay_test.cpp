@@ -845,6 +845,66 @@ TEST_F(DeviceRelayTest, WithoutStrictTheEngineTakesWhatTheRelayDoesNot) {
               Route::kEngine);
 }
 
+// Host staging (tests only) finds a peer's relay in the options: a host
+// buffer names none in the segment descriptors.
+TEST_F(DeviceRelayTest, HostStagingFindsPeersInTheOptions) {
+    DeviceRelayOptions options;
+    options.slot_bytes = kSlot;
+    options.same_host = true;
+    options.host_staging = true;
+    owner.start(options);
+    ASSERT_FALSE(HasFatalFailure());
+    // Without an entry the peer is not relayed to.
+    {
+        Node stranger;
+        stranger.start(options);
+        ASSERT_FALSE(HasFatalFailure());
+        std::vector<char> probe(4096);
+        EXPECT_FALSE(stranger.relay->eligible(owner.name, remote(0), 4096,
+                                              {{probe.data(), probe.size()}}));
+        stranger.stop();
+    }
+    options.peers = {{owner.name, owner.relay->endpoint()}};
+    requester.start(options);
+    ASSERT_FALSE(HasFatalFailure());
+
+    const size_t size = 2 * kSlot + 5;
+    auto data = pattern(size, 47);
+    ASSERT_EQ(run({{owner.name, data.data(), remote(100), size}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region + 100, data.data(), size), 0);
+    std::vector<char> back(size);
+    ASSERT_EQ(run({{owner.name, back.data(), remote(100), size}},
+                  TransferRequest::READ),
+              ErrorCode::OK);
+    EXPECT_EQ(back, data);
+    EXPECT_EQ(fallbacks, 0);
+    EXPECT_EQ(owner.relay->stats().served_requests, 6u);
+}
+
+TEST(DeviceRelayStagingTest, HostStagingCanSimulateADevice) {
+    char buffer[64];
+    std::memset(buffer, 7, sizeof(buffer));
+    auto plain = MakeHostRelayStaging(kSlot, 3);
+    ASSERT_TRUE(plain);
+    EXPECT_TRUE(plain->isHostMemory(buffer));
+    EXPECT_FALSE(plain->isDeviceMemory(buffer));
+    EXPECT_EQ(plain->deviceOf(buffer), -1);
+
+    auto simulated = MakeHostRelayStaging(kSlot, 3, 5);
+    ASSERT_TRUE(simulated);
+    EXPECT_EQ(simulated->deviceId(), 3);
+    EXPECT_FALSE(simulated->isHostMemory(buffer));
+    EXPECT_TRUE(simulated->isDeviceMemory(buffer));
+    EXPECT_EQ(simulated->deviceOf(buffer), 5);
+    // The copies stay plain memory copies.
+    ASSERT_TRUE(simulated->copyIn(simulated->base(), buffer, sizeof(buffer)));
+    char out[64] = {};
+    ASSERT_TRUE(simulated->copyOut(out, simulated->base(), sizeof(out)));
+    EXPECT_EQ(std::memcmp(out, buffer, sizeof(out)), 0);
+}
+
 // The submitter sends eligible transfers through the relay and the rest, or
 // what the relay gives up on, through the transfer engine.
 class DeviceRelaySubmitterTest : public DeviceRelayTest {
@@ -1178,10 +1238,12 @@ TEST(DeviceRelayConfigTest, ReadsTheEnvironment) {
 }
 
 constexpr const char* kRelayVariables[] = {
-    "MC_STORE_DEVICE_RELAY_SIZE_MB",   "MC_STORE_DEVICE_RELAY_SLOT_MB",
-    "MC_STORE_DEVICE_RELAY_DEVICES",   "MC_STORE_DEVICE_RELAY_SAME_HOST",
-    "MC_STORE_DEVICE_RELAY_MIN_BYTES", "MC_STORE_DEVICE_RELAY_DEVICE_SOURCE",
-    "MC_STORE_DEVICE_RELAY_STRICT"};
+    "MC_STORE_DEVICE_RELAY_SIZE_MB",      "MC_STORE_DEVICE_RELAY_SLOT_MB",
+    "MC_STORE_DEVICE_RELAY_DEVICES",      "MC_STORE_DEVICE_RELAY_SAME_HOST",
+    "MC_STORE_DEVICE_RELAY_MIN_BYTES",    "MC_STORE_DEVICE_RELAY_DEVICE_SOURCE",
+    "MC_STORE_DEVICE_RELAY_STRICT",       "MC_STORE_DEVICE_RELAY_PORT",
+    "MC_STORE_DEVICE_RELAY_HOST_STAGING", "MC_STORE_DEVICE_RELAY_SIM_DEVICE",
+    "MC_STORE_DEVICE_RELAY_PEERS"};
 
 TEST(DeviceRelayConfigTest, StrictOutlivesARelayLeftOff) {
     for (const char* name : kRelayVariables) unsetenv(name);
@@ -1209,6 +1271,65 @@ TEST(DeviceRelayConfigTest, StrictOutlivesARelayLeftOff) {
     config = DeviceRelayConfig::FromEnvironment();
     EXPECT_TRUE(config.strict);
     EXPECT_EQ(config.staging_bytes, 0u);
+    for (const char* name : kRelayVariables) unsetenv(name);
+}
+
+TEST(DeviceRelayConfigTest, ReadsDeviceSourcePortAndTheTestMode) {
+    for (const char* name : kRelayVariables) unsetenv(name);
+    setenv("MC_STORE_DEVICE_RELAY_SIZE_MB", "64", 1);
+    auto config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_EQ(config.staging_bytes, 64ull << 20);
+    // Device memory is carried unless switched off.
+    EXPECT_TRUE(config.device_source);
+    EXPECT_EQ(config.port, 0);
+    EXPECT_EQ(config.host_staging_devices, 0u);
+    EXPECT_FALSE(config.simulated_device);
+    EXPECT_TRUE(config.peers.empty());
+
+    setenv("MC_STORE_DEVICE_RELAY_DEVICE_SOURCE", "0", 1);
+    EXPECT_FALSE(DeviceRelayConfig::FromEnvironment().device_source);
+    unsetenv("MC_STORE_DEVICE_RELAY_DEVICE_SOURCE");
+
+    setenv("MC_STORE_DEVICE_RELAY_PORT", "17900", 1);
+    // Settings of the test mode mean nothing without it.
+    setenv("MC_STORE_DEVICE_RELAY_SIM_DEVICE", "1", 1);
+    setenv("MC_STORE_DEVICE_RELAY_PEERS", "nonsense", 1);
+    config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_EQ(config.staging_bytes, 64ull << 20);
+    EXPECT_TRUE(config.device_source);
+    EXPECT_EQ(config.port, 17900);
+    EXPECT_FALSE(config.simulated_device);
+    EXPECT_TRUE(config.peers.empty());
+
+    setenv("MC_STORE_DEVICE_RELAY_HOST_STAGING", "2", 1);
+    setenv("MC_STORE_DEVICE_RELAY_PEERS",
+           "10.0.0.2:12345=10.0.0.2:17900, 10.0.0.3 = 10.0.0.3:17901", 1);
+    config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_EQ(config.host_staging_devices, 2u);
+    EXPECT_EQ(config.simulated_device, std::optional<int32_t>(1));
+    EXPECT_EQ(config.peers.size(), 2u);
+    EXPECT_EQ(config.peers["10.0.0.2:12345"], "10.0.0.2:17900");
+    EXPECT_EQ(config.peers["10.0.0.3"], "10.0.0.3:17901");
+
+    // A value that cannot be read turns the relay off.
+    const std::pair<const char*, const char*> bad[] = {
+        {"MC_STORE_DEVICE_RELAY_PORT", "70000"},
+        {"MC_STORE_DEVICE_RELAY_HOST_STAGING", "65"},
+        {"MC_STORE_DEVICE_RELAY_SIM_DEVICE", "x"},
+        {"MC_STORE_DEVICE_RELAY_SIM_DEVICE", "-1"},
+        {"MC_STORE_DEVICE_RELAY_PEERS", "a=b"},
+        {"MC_STORE_DEVICE_RELAY_PEERS", "a=b:1,c"},
+        {"MC_STORE_DEVICE_RELAY_PEERS", "=b:1"},
+        {"MC_STORE_DEVICE_RELAY_PEERS", "a=b:port"},
+    };
+    for (const auto& [name, value] : bad) {
+        const std::string good = std::getenv(name);
+        setenv(name, value, 1);
+        EXPECT_EQ(DeviceRelayConfig::FromEnvironment().staging_bytes, 0u)
+            << name << "=" << value;
+        setenv(name, good.c_str(), 1);
+    }
+    EXPECT_EQ(DeviceRelayConfig::FromEnvironment().staging_bytes, 64ull << 20);
     for (const char* name : kRelayVariables) unsetenv(name);
 }
 

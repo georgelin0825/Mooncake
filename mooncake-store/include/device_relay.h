@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -91,9 +92,12 @@ std::vector<std::unique_ptr<DeviceRelayStaging>> MakeAcceleratorRelayStagings(
     size_t bytes, const std::vector<int32_t>& devices = {});
 
 // Host memory standing in for device memory, to run the relay without an
-// accelerator.
-std::unique_ptr<DeviceRelayStaging> MakeHostRelayStaging(size_t bytes,
-                                                         int32_t device_id = 0);
+// accelerator (tests only). With `simulated_device`, every buffer of the
+// process counts as device memory of that device, which runs the path for
+// device buffers without an accelerator too.
+std::unique_ptr<DeviceRelayStaging> MakeHostRelayStaging(
+    size_t bytes, int32_t device_id = 0,
+    std::optional<int32_t> simulated_device = std::nullopt);
 
 struct DeviceRelayOptions {
     // Largest piece moved in one round. The staging memory of a device is
@@ -120,6 +124,14 @@ struct DeviceRelayOptions {
     // peers on this host and device memory of peers keep their paths.
     // min_bytes does not apply.
     bool strict = false;
+    // Tests only. The staging memory is host memory standing in for device
+    // memory: the middle hop takes whatever transport the engine has, and
+    // since a host buffer carries no relay location, peers are found in
+    // `peers` instead of the segment descriptors.
+    bool host_staging = false;
+    // Tests only, with host_staging: relay endpoints ("<host>:<port>") by
+    // segment name, or by host for every segment of that host.
+    std::unordered_map<std::string, std::string> peers;
 };
 
 // `length` bytes between `local` and address `remote` of the segment
