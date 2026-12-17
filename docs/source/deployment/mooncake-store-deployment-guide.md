@@ -1631,6 +1631,7 @@ Do not run binaries from before and after checksum support was introduced in the
 |----------|---------|-------------|
 | `MC_STORE_MEMCPY` | auto | Prefer local memcpy when source/destination are on the same client. When unset, auto-detected by transport: **enabled** in a TCP-only environment and when the HIP transport is installed (the copy then runs on the GPU's copy engines), **disabled** when an RDMA/other transport is available without HIP. Accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` to override |
 | `MC_STORE_MEMCPY_WORKERS` | `2` with a HIP device, else `1` | Threads of the local memcpy path (1-16). A device copy runs on the GPU's DMA engines, so a second thread lets copies of one client overlap; a CPU memcpy is bound by memory bandwidth |
+| `MC_HIP_COPY_SYNC` | `false` | HIP builds: copy with a blocking `hipMemcpy` followed by a null-stream synchronize, instead of on the calling thread's non-blocking stream. Either way a copy returns only once it has finished |
 | `MC_STORE_CLIENT_SETUP_RETRIES` | `20` | Number of times to retry client registration on failure |
 | `MC_CXL_DEV_SIZE` | unset | CXL device size in raw bytes for client-side allocation. **Required when `protocol="cxl"`** — the client aborts at startup if it is missing |
 
@@ -1644,22 +1645,51 @@ host buffer -> local device staging -> peer device staging -> peer host segment
 
 Each client reserves device memory for staging and runs a small RPC service. The client starting a `put`/`get` stages its side and asks the segment owner to do the rest; the hop in the middle is an ordinary transfer between the two staging buffers.
 
-By default a client stages on every accelerator it can see. A transfer is moved in rounds of one slot each, and both clients take their devices in turn for every round, passing over a device whose slots are all in use, so the traffic is spread evenly over the devices of both hosts, for one large transfer as well as for many small ones. Requires `protocol="hip"` on both clients, and a device transport that reaches the peer: same-host GPU IPC always does, another host needs a build with HIP fabric sharing and both accelerators in one vPOD. A transfer that does not qualify, or that the relay gives up on, goes through the Transfer Engine as before.
+By default a client stages on every accelerator it can see. A transfer is moved in rounds of one slot each, up to four rounds of one operation at once, and both clients take their devices in turn for every round, passing over a device whose slots are all in use, so the traffic is spread evenly over the devices of both hosts, for one large transfer as well as for many small ones. Requires `protocol="hip"` on both clients, and a device transport that reaches the peer: same-host GPU IPC always does, another host needs a build with HIP fabric sharing and both accelerators in one vPOD. A transfer that does not qualify, or that the relay gives up on, goes through the Transfer Engine as before (unless `MC_STORE_DEVICE_RELAY_STRICT` is set).
+
+The client starting a transfer may hold its side in device memory too (a KV cache): the copy into or out of its slot then stays on the GPU. When that device memory is registered with the Transfer Engine under a share handle the owner can open, the round skips the requester's slot altogether, and the owner moves its slot straight from or into the buffer:
+
+```
+device buffer -> peer device staging -> peer host segment
+```
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MC_STORE_DEVICE_RELAY_SIZE_MB` | `0` | Device memory reserved for staging on each relay device, in MiB. `0` leaves the relay off. Must hold at least two slots |
 | `MC_STORE_DEVICE_RELAY_SLOT_MB` | `16` | Largest piece moved in one round, in MiB. The staging memory of a device is cut into slots of this size; half of them stage this client's own transfers, the other half serve its peers |
 | `MC_STORE_DEVICE_RELAY_DEVICES` | all visible | Comma-separated ids of the devices to stage on, as the process numbers them (`0,2`). A device that cannot provide the memory is left out with a warning; a list that cannot be read leaves the relay off |
-| `MC_STORE_DEVICE_RELAY_MIN_BYTES` | `0` | Transfers smaller than this stay on the Transfer Engine |
+| `MC_STORE_DEVICE_RELAY_MIN_BYTES` | `0` | Transfers smaller than this stay on the Transfer Engine (not in strict mode) |
 | `MC_STORE_DEVICE_RELAY_SAME_HOST` | `false` | Also relay between two clients on one host. Meant for testing: TCP loopback or `MC_STORE_MEMCPY` is the better path there |
+| `MC_STORE_DEVICE_RELAY_DEVICE_SOURCE` | `true` | Also relay transfers whose local buffer is device memory of this process. A round stages on the buffer's own GPU while it has a slot free, else on the next device in turn. `0` sends such transfers to the Transfer Engine |
+| `MC_STORE_DEVICE_RELAY_DIRECT` | `true` | Rounds whose local buffers are device memory registered with a share handle skip this client's slot when the owner can open the buffers; when it cannot, the round goes through a slot here, and so do later rounds to that peer for a while (30 s) |
+| `MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT` | `4` | Rounds of one operation that run at once (1-64), each in a slot of its own. An operation whose transfers write the same bytes twice runs its rounds one at a time. `1` runs every operation's rounds one after the other |
+| `MC_STORE_DEVICE_RELAY_STRICT` | `false` | Host memory of another host goes through the relay or not at all: what the relay cannot take, or gives up on, fails with `UNAVAILABLE_IN_CURRENT_MODE` (-1011) instead of going to the Transfer Engine, which could carry it over the network. This client's own segments, peers on the same host and device segments keep their paths. Holds even when the relay could not start; failures are counted by reason and logged at most once per reason every 10 s |
+| `MC_STORE_DEVICE_RELAY_PORT` | `0` | Port of the relay service; `0` takes a free one |
+| `MC_STORE_DEVICE_RELAY_HOST_STAGING` | `0` | **Tests only.** Run the relay without an accelerator: stage in host memory on this many simulated devices. The middle hop then takes whatever transport the engine has (TCP) |
+| `MC_STORE_DEVICE_RELAY_SIM_DEVICE` | unset | **Tests only**, with host staging: every buffer of the process counts as device memory of this device, to run the device-memory path |
+| `MC_STORE_DEVICE_RELAY_PEERS` | unset | **Tests only**, with host staging: relay endpoints of peers, `<engine endpoint or host>=<host>:<port>,...`, since a host buffer names no relay |
+
+A value of these variables that cannot be read leaves the relay off; `MC_STORE_DEVICE_RELAY_STRICT` still holds then.
 
 Notes:
 
-- Only host-memory segments are served, and only to transfers whose local buffers are host memory. Device segments keep their direct device-to-device path.
+- Only host-memory segments are served. Transfers whose local buffers are device memory are relayed too unless `MC_STORE_DEVICE_RELAY_DEVICE_SOURCE=0`. Device segments keep their direct device-to-device path.
+- A staging slot is handed to the peer, or to the next round, only after the copy into or out of it has finished: the HIP device copies wait for their stream (`hipMemcpy` alone can return before a device-to-device copy, or the DMA of a pageable-host copy, has finished).
+- An operation completes, falls back or fails only once none of its rounds is running any more.
+- A batch whose replicas need different paths (this client's own segment, a host segment of another host, a device segment) is cut into one batch per path; it completes when all parts have, with the first error any part reports.
 - The staging buffer is registered with the location `device-relay:<host>:<port>`, which is how peers find the service. Do not combine the relay with a transport that interprets the location of a registration (RDMA NIC selection).
-- The clients log the bytes each device staged when they shut down (`Device relay stopped: ... bytes by device: 0=... 1=...`).
-- A client that gets no answer to a relay request asks the owner to fence it before falling back, so the owner never writes a segment for a request the caller has given up on. When the owner cannot be reached for that either, the transfer fails and its staging slot stays out of use.
+- The clients log what they moved when they shut down: `Device relay stopped: relayed <ops> ops / <bytes> bytes (<n> from device memory), <f> fell back, <x> failed, <r> refused (strict); served <s> requests / <sb> bytes, rejected <j>; retired <t> slots; bytes by device: 0=... 1=...`, then `Device relay rounds: <n> run, at most <k> of one operation at once (limit <l>); <d> direct, <s> through a slot; served <x> direct requests`.
+- A client that gets no answer to a relay request asks the owner to fence it before falling back, so the owner never writes a segment for a request the caller has given up on. When the owner cannot be reached for that either, the transfer fails and its staging slot stays out of use (a direct round has no slot of its own: the transfer fails).
+- The relay's requests carry fields this version added: run the same version on all clients of a deployment.
+
+#### Device Segments and Strict Ordered Placement
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MC_STORE_SEGMENT_DEVICE` | unset | Client, `protocol="hip"`: the global segment goes to device memory of this GPU ordinal, allocated fabric-exportable where the device supports it, so GPUs on another tray reach it over the fabric in one hop. Setup fails when the value is not an ordinal, the protocol is not `hip`, or the memory cannot be allocated |
+| `MC_MASTER_STRICT_PREFERRED_SEGMENTS` | `false` | Master: a request naming preferred segments is placed in those segments only, tried in the order named. A full, unmounted or not serving segment passes the replica on to the next; no other segment is used, and with none of them mounted with room the request fails with `NO_AVAILABLE_HANDLE` |
+
+`ReplicateConfig.preferred_segments` may name more segments than `replica_num`: the rest are further candidates, in order. A segment's name is its client's `local_hostname`, so a host lending both DRAM and device memory runs them as separate clients. See [Tiered P/D Memory](../design/store/tiered-pd-memory.md).
 
 #### MMap Buffer & HugePages
 
