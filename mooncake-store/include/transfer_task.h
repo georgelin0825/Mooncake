@@ -422,11 +422,15 @@ struct MemcpyTask {
         : operations(std::move(ops)), state(std::move(s)) {}
 };
 
+// Threads of a MemcpyWorkerPool: MC_STORE_MEMCPY_WORKERS (1-16), or
+// `default_workers` when it is unset or cannot be read.
+int MemcpyWorkerCount(int default_workers);
+
 /**
  * @brief Thread pool for asynchronous memcpy operations
  *
- * This class manages a single worker thread that executes memcpy operations
- * asynchronously.
+ * This class manages the worker threads (MemcpyWorkerCount()) that execute
+ * memcpy operations asynchronously.
  */
 class MemcpyWorkerPool {
    public:

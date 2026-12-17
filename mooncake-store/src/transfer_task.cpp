@@ -13,8 +13,12 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "ascii_string.h"
 #include "config/transfer_submitter_config.h"
 #include "config/nof_debug_config.h"
+#include "environ.h"
+#include "environment_variables.h"
+#include "integer_parser.h"
 #include "config/fileread_worker_pool_config.h"
 #include "config/nof_worker_pool_config.h"
 #include "device/accelerator_registry.h"
@@ -736,16 +740,35 @@ void NofWorkerPool::workerThread(int work_idx) {
 // ============================================================================
 // MemcpyWorkerPool Implementation
 // ============================================================================
-// Since memcpy is bound by memory bandwidth, we only need one worker thread.
+// A CPU memcpy is bound by memory bandwidth, so one worker thread is the
+// default. A device copy (hipMemcpy / cudaMemcpy) runs on the GPU's DMA
+// engines, where a second thread lets a put and a get of one client overlap:
+// MC_STORE_MEMCPY_WORKERS raises the count.
 constexpr int kDefaultMemcpyWorkers = 1;
+constexpr int kMaxMemcpyWorkers = 16;
+
+int MemcpyWorkerCount(int default_workers) {
+    const std::string raw = Environ::ReadOr(
+        TransferSubmitterEnvironmentVariables::MC_STORE_MEMCPY_WORKERS,
+        std::string());
+    const std::string_view text = TrimAsciiWhitespace(raw);
+    if (text.empty()) return default_workers;
+    const auto value = TryParseInteger<int>(text);
+    if (!value || *value < 1 || *value > kMaxMemcpyWorkers) {
+        LOG(WARNING) << "Invalid MC_STORE_MEMCPY_WORKERS='" << raw
+                     << "', using " << default_workers;
+        return default_workers;
+    }
+    return *value;
+}
 
 MemcpyWorkerPool::MemcpyWorkerPool() : shutdown_(false) {
-    VLOG(1) << "Creating MemcpyWorkerPool with " << kDefaultMemcpyWorkers
-            << " workers";
+    const int num_workers = MemcpyWorkerCount(kDefaultMemcpyWorkers);
+    VLOG(1) << "Creating MemcpyWorkerPool with " << num_workers << " workers";
 
     // Start worker threads
-    workers_.reserve(kDefaultMemcpyWorkers);
-    for (int i = 0; i < kDefaultMemcpyWorkers; ++i) {
+    workers_.reserve(num_workers);
+    for (int i = 0; i < num_workers; ++i) {
         workers_.emplace_back(&MemcpyWorkerPool::workerThread, this);
     }
 }

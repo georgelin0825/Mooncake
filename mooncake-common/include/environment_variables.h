@@ -272,6 +272,15 @@ struct TransferSubmitterEnvironmentVariables {
     // Keep the raw string to preserve the legacy token set, whitespace,
     // invalid-value fallback, and warning behavior.
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_MEMCPY);
+    // Threads copying a client's local transfers (1-16). Preserve the raw
+    // value in invalid-value warnings.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_MEMCPY_WORKERS);
+};
+
+struct HipCopyEnvironmentVariables {
+    // Copies with a blocking hipMemcpy on the null stream instead of the
+    // calling thread's non-blocking stream.
+    MC_DEFINE_ENV_VAR(bool, MC_HIP_COPY_SYNC);
 };
 
 struct DeviceRelayEnvironmentVariables {
