@@ -16,14 +16,18 @@ Processes:
            (preferred_segments=[own, owner], placed strictly in that order)
 
 Modes:
-  host        host buffers through the relay
-  device      a simulated device (MC_STORE_DEVICE_RELAY_DEVICE_SOURCE is on by
-              default): every relayed operation is a device-memory one, staged
-              on the buffer's device
-  device-off  the same buffers with MC_STORE_DEVICE_RELAY_DEVICE_SOURCE=0: not
-              relayed, the engine carries them
-  strict      MC_STORE_DEVICE_RELAY_STRICT=1: the peer without a working
-              relay is refused instead of falling back
+  host         host buffers through the relay, rounds of one operation at once
+  device       a simulated device (MC_STORE_DEVICE_RELAY_DEVICE_SOURCE and
+               MC_STORE_DEVICE_RELAY_DIRECT are on by default): the worker's
+               registered buffers count as device memory the owner may open,
+               so every relayed round goes straight between them and the
+               owner's slot, with no slot at the worker
+  device-slot  the same with MC_STORE_DEVICE_RELAY_DIRECT=0: every round
+               stages in a slot on the buffer's device
+  device-off   the same buffers with MC_STORE_DEVICE_RELAY_DEVICE_SOURCE=0:
+               not relayed, the engine carries them
+  strict       MC_STORE_DEVICE_RELAY_STRICT=1: the peer without a working
+               relay is refused instead of falling back
 
 Usage (inside the CPU container):
   python3 device_relay_cpu_check.py --master <mooncake_master> \
@@ -47,6 +51,9 @@ OWN_MB = 16
 OWNER_MB = 512
 PLAIN_MB = 64
 PLAIN_OBJECTS = 3
+# Objects of four slots (MC_STORE_DEVICE_RELAY_SLOT_MB=1 below).
+BIG = 4 * OBJECT
+BIG_OBJECTS = 2
 
 
 def free_port():
@@ -140,7 +147,9 @@ def role_worker(args):
     back_ptr = ctypes.addressof(ctypes.c_char.from_buffer(back))
     assert store.register_buffer(out_ptr, size) == 0
     assert store.register_buffer(back_ptr, size) == 0
-    seed = {"host": 1, "device": 2, "device-off": 3, "strict": 4}[args.mode]
+    seed = {"host": 1, "device": 2, "device-off": 3, "strict": 4, "device-slot": 5}[
+        args.mode
+    ]
     for i in range(OBJECTS):
         fill(out, i * OBJECT, OBJECT, seed + i)
 
@@ -171,6 +180,24 @@ def role_worker(args):
         keys, [back_ptr + i * OBJECT for i in range(OBJECTS)], [OBJECT] * OBJECTS
     )
     batch_ok = list(batch) == [OBJECT] * OBJECTS and back[:] == out[:]
+
+    # Objects of several slots at the owner: the rounds of one of them run at
+    # once.
+    big_config = ReplicateConfig()
+    big_config.replica_num = 1
+    big_config.preferred_segments = [args.owner]
+    big_keys = [f"{args.mode}-big-{i}" for i in range(BIG_OBJECTS)]
+    big_rcs = [
+        store.put_from(key, out_ptr + i * BIG, BIG, big_config)
+        for i, key in enumerate(big_keys)
+    ]
+    big_ok = big_rcs == [0] * BIG_OBJECTS
+    back[:] = b"\0" * size
+    for i, key in enumerate(big_keys):
+        if not big_ok:
+            break
+        n = store.get_into(key, back_ptr + i * BIG, BIG)
+        big_ok = n == BIG and back[i * BIG : (i + 1) * BIG] == out[i * BIG : (i + 1) * BIG]
 
     # A peer whose relay cannot be reached.
     plain = ReplicateConfig()
@@ -204,6 +231,7 @@ def role_worker(args):
                 "tiers": tiers,
                 "get_ok": get_ok,
                 "batch_ok": batch_ok,
+                "big_ok": big_ok,
                 "plain_rcs": plain_rcs,
                 "plain_reads": plain_reads,
             }
@@ -220,11 +248,17 @@ STOPPED = re.compile(
     r"(\d+) requests / (\d+) bytes, rejected (\d+); retired (\d+) slots; bytes by "
     r"device:(.*)"
 )
+ROUNDS = re.compile(
+    r"Device relay rounds: (\d+) run, at most (\d+) of one operation at once "
+    r"\(limit (\d+)\); (\d+) direct, (\d+) through a slot; served (\d+) direct "
+    r"requests"
+)
 
 
 def relay_stats(log):
     found = STOPPED.findall(log)
-    if not found:
+    rounds = ROUNDS.findall(log)
+    if not found or not rounds:
         return None
     f = found[-1]
     devices = dict(
@@ -244,6 +278,15 @@ def relay_stats(log):
     ]
     stats = dict(zip(keys, (int(x) for x in f[:10])))
     stats["devices"] = devices
+    round_keys = [
+        "rounds",
+        "peak_rounds",
+        "rounds_limit",
+        "direct_rounds",
+        "slot_rounds",
+        "served_direct",
+    ]
+    stats.update(zip(round_keys, (int(x) for x in rounds[-1])))
     return stats
 
 
@@ -349,8 +392,13 @@ def driver(args):
 
         modes = {
             "host": {},
-            # MC_STORE_DEVICE_RELAY_DEVICE_SOURCE is on by default.
+            # MC_STORE_DEVICE_RELAY_DEVICE_SOURCE and _DIRECT are on by
+            # default.
             "device": {"MC_STORE_DEVICE_RELAY_SIM_DEVICE": "1"},
+            "device-slot": {
+                "MC_STORE_DEVICE_RELAY_SIM_DEVICE": "1",
+                "MC_STORE_DEVICE_RELAY_DIRECT": "0",
+            },
             "device-off": {
                 "MC_STORE_DEVICE_RELAY_SIM_DEVICE": "1",
                 "MC_STORE_DEVICE_RELAY_DEVICE_SOURCE": "0",
@@ -409,7 +457,11 @@ def driver(args):
             )
             check(results, f"{mode}: get_into reads back", result["get_ok"])
             check(results, f"{mode}: mixed batch_get_into reads back", result["batch_ok"])
+            check(results, f"{mode}: objects of four slots at the owner read back", result["big_ok"])
             relayed_min = 2 * owner_count + 1
+            # Each object is one round: a put and a get each, and once more in
+            # the batch read.
+            rounds_min = 3 * owner_count
             if mode == "host":
                 check(results, "host: owner objects relayed", stats["relayed_ops"] >= relayed_min, stats)
                 check(results, "host: no device-memory ops", stats["device_source_ops"] == 0)
@@ -419,20 +471,53 @@ def driver(args):
                     all(b > 0 for b in stats["devices"].values()),
                     stats["devices"],
                 )
-            elif mode == "device":
-                check(results, "device: owner objects relayed", stats["relayed_ops"] >= relayed_min, stats)
+                # A batch read is one operation per object here, each of one
+                # slot; only the objects of four slots have rounds to overlap.
                 check(
                     results,
-                    "device: every relayed op is a device-memory op",
+                    "host: rounds of one object of four slots ran at once",
+                    stats["peak_rounds"] >= 2 and stats["rounds_limit"] == 4,
+                    stats,
+                )
+                check(
+                    results,
+                    "host: every round through a slot",
+                    stats["slot_rounds"] >= rounds_min and stats["direct_rounds"] == 0,
+                    stats,
+                )
+            elif mode in ("device", "device-slot"):
+                check(results, f"{mode}: owner objects relayed", stats["relayed_ops"] >= relayed_min, stats)
+                check(
+                    results,
+                    f"{mode}: every relayed op is a device-memory op",
                     stats["device_source_ops"] == stats["relayed_ops"],
                 )
-                # One at a time (the puts and gets of single objects) every
-                # round stages on the buffer's device 1; only concurrent
-                # batch reads spill to device 0 once device 1's slots are
-                # all taken.
+            if mode == "device":
                 check(
                     results,
-                    "device: staged on the buffer's device first",
+                    "device: rounds straight between the buffers and the owner's slot",
+                    stats["direct_rounds"] >= rounds_min and stats["slot_rounds"] == 0,
+                    stats,
+                )
+                check(
+                    results,
+                    "device: nothing staged at this end",
+                    all(b == 0 for b in stats["devices"].values()),
+                    stats["devices"],
+                )
+            elif mode == "device-slot":
+                check(
+                    results,
+                    "device-slot: every round through a slot",
+                    stats["slot_rounds"] >= rounds_min and stats["direct_rounds"] == 0,
+                    stats,
+                )
+                # Every round stages on the buffer's device 1 while it has a
+                # slot free; only rounds beyond its slots would spill to
+                # device 0.
+                check(
+                    results,
+                    "device-slot: staged on the buffer's device first",
                     stats["devices"].get(1, 0) >= 2 * owner_count * OBJECT
                     and stats["devices"].get(1, 0) > stats["devices"].get(0, 0),
                     stats["devices"],
@@ -482,6 +567,14 @@ def driver(args):
     if served is not None:
         check(results, "owner: served relay requests", served["served_requests"] > 0, served)
         check(results, "owner: rejected none", served["rejected"] == 0, served)
+        check(
+            results,
+            "owner: served direct requests (device mode)",
+            served["served_direct"] > 0 and served["served_direct"] < served["served_requests"],
+            served,
+        )
+    else:
+        check(results, "owner: logged its relay", False)
     failed = [name for name, ok, _ in results if not ok]
     print(f"{len(results) - len(failed)} passed, {len(failed)} failed", flush=True)
     return 1 if failed or not results else 0

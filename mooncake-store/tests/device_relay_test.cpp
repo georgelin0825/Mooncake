@@ -14,6 +14,7 @@
 
 #include "device_relay.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -827,6 +828,147 @@ TEST_F(DeviceRelayTest, TransfersWritingTheSameBytesRunInOrder) {
     EXPECT_EQ(fallbacks, 0);
 }
 
+// A device buffer registered with the transfer engine, which the owner can
+// open, skips the requester's slot: the owner moves its slot straight from
+// and into it. The requester runs in host staging (tests only), where any
+// registered buffer counts as one a peer may open; the owner does not, so
+// it checks the buffer against the requester's device ranges it knows.
+class DeviceRelayDirectTest : public DeviceRelayTest {
+   protected:
+    std::vector<char> buffer;
+
+    void startDirect(size_t size, bool reachable,
+                     DeviceRelayOptions options = {}) {
+        options.slot_bytes = kSlot;
+        options.same_host = true;
+        DeviceRelayOptions requester_options = options;
+        requester_options.host_staging = true;
+        requester.start(requester_options);
+        owner.start(options);
+        ASSERT_FALSE(HasFatalFailure());
+        buffer.assign(size, 0);
+        ASSERT_EQ(requester.engine->registerLocalMemory(buffer.data(), size),
+                  0);
+        requester.staging->device_address = buffer.data();
+        requester.staging->device_length = size;
+        connect(requester, owner);
+        owner.relay->setPeerResolver(
+            [this, size, reachable](
+                const std::string& peer) -> std::optional<DeviceRelay::Peer> {
+                if (peer != requester.name) return std::nullopt;
+                DeviceRelay::Peer found{requester.relay->endpoint(), {}, {}};
+                if (reachable)
+                    found.direct_ranges.emplace_back(
+                        reinterpret_cast<uint64_t>(buffer.data()), size);
+                return found;
+            });
+    }
+
+    void TearDown() override {
+        if (requester.engine && !buffer.empty())
+            requester.engine->unregisterLocalMemory(buffer.data());
+        DeviceRelayTest::TearDown();
+    }
+};
+
+TEST_F(DeviceRelayDirectTest, RegisteredDeviceBufferSkipsTheSlot) {
+    const size_t size = 3 * kSlot + 5;
+    startDirect(size, /*reachable=*/true);
+    ASSERT_FALSE(HasFatalFailure());
+    auto data = pattern(size, 91);
+    std::memcpy(buffer.data(), data.data(), size);
+    ASSERT_EQ(run({{owner.name, buffer.data(), remote(64), size}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region + 64, data.data(), size), 0);
+    EXPECT_EQ(owner.region[63], 0);
+    EXPECT_EQ(owner.region[64 + size], 0);
+    std::fill(buffer.begin(), buffer.end(), 0);
+    ASSERT_EQ(run({{owner.name, buffer.data(), remote(64), size}},
+                  TransferRequest::READ),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(buffer.data(), data.data(), size), 0);
+
+    // Four rounds each way, none through a slot of the requester.
+    EXPECT_EQ(requester.staging->device_copies, 0);
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.direct_rounds, 8u);
+    EXPECT_EQ(stats.slot_rounds, 0u);
+    EXPECT_EQ(stats.relayed_ops, 2u);
+    EXPECT_EQ(stats.relayed_bytes, 2 * size);
+    EXPECT_EQ(stats.device_source_ops, 2u);
+    EXPECT_EQ(deviceBytes(*requester.relay), std::vector<uint64_t>{0});
+    // The owner stages on its side as ever.
+    const auto served = owner.relay->stats();
+    EXPECT_EQ(served.served_requests, 8u);
+    EXPECT_EQ(served.served_direct_requests, 8u);
+    EXPECT_EQ(served.served_bytes, 2 * size);
+    EXPECT_EQ(fallbacks, 0);
+}
+
+TEST_F(DeviceRelayDirectTest, BufferTheOwnerCannotOpenGoesThroughASlot) {
+    const size_t size = 2 * kSlot;
+    startDirect(size, /*reachable=*/false);
+    ASSERT_FALSE(HasFatalFailure());
+    auto data = pattern(size, 92);
+    std::memcpy(buffer.data(), data.data(), size);
+    ASSERT_EQ(run({{owner.name, buffer.data(), remote(0), size}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), size), 0);
+    auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.direct_rounds, 0u);
+    EXPECT_EQ(stats.slot_rounds, 2u);
+    EXPECT_EQ(requester.staging->device_copies, 2);
+    // Not a rejection: nothing moved, the round came again through a slot.
+    EXPECT_EQ(owner.relay->stats().rejected_requests, 0u);
+    EXPECT_EQ(owner.relay->stats().served_direct_requests, 0u);
+
+    // The owner is not asked again for a while.
+    std::fill(buffer.begin(), buffer.end(), 0);
+    ASSERT_EQ(run({{owner.name, buffer.data(), remote(0), size}},
+                  TransferRequest::READ),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(buffer.data(), data.data(), size), 0);
+    stats = requester.relay->stats();
+    EXPECT_EQ(stats.direct_rounds, 0u);
+    EXPECT_EQ(stats.slot_rounds, 4u);
+    EXPECT_EQ(owner.relay->stats().served_requests, 4u);
+    EXPECT_EQ(fallbacks, 0);
+}
+
+TEST_F(DeviceRelayDirectTest, UnregisteredBufferGoesThroughASlot) {
+    startDirect(kSlot, /*reachable=*/true);
+    ASSERT_FALSE(HasFatalFailure());
+    auto other = pattern(kSlot, 93);
+    requester.staging->device_address = other.data();
+    requester.staging->device_length = other.size();
+    ASSERT_EQ(run({{owner.name, other.data(), remote(0), other.size()}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, other.data(), other.size()), 0);
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.direct_rounds, 0u);
+    EXPECT_EQ(stats.slot_rounds, 1u);
+    EXPECT_EQ(requester.staging->device_copies, 1);
+}
+
+TEST_F(DeviceRelayDirectTest, DirectOffGoesThroughASlot) {
+    DeviceRelayOptions options;
+    options.direct = false;
+    startDirect(kSlot, /*reachable=*/true, options);
+    ASSERT_FALSE(HasFatalFailure());
+    auto data = pattern(kSlot, 94);
+    std::memcpy(buffer.data(), data.data(), data.size());
+    ASSERT_EQ(run({{owner.name, buffer.data(), remote(0), data.size()}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), data.size()), 0);
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.direct_rounds, 0u);
+    EXPECT_EQ(stats.slot_rounds, 1u);
+}
+
 TEST_F(DeviceRelayTest, StrictRelayFailsInsteadOfFallingBack) {
     DeviceRelayOptions options;
     options.strict = true;
@@ -1341,6 +1483,7 @@ constexpr const char* kRelayVariables[] = {
     "MC_STORE_DEVICE_RELAY_MIN_BYTES",
     "MC_STORE_DEVICE_RELAY_DEVICE_SOURCE",
     "MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT",
+    "MC_STORE_DEVICE_RELAY_DIRECT",
     "MC_STORE_DEVICE_RELAY_STRICT",
     "MC_STORE_DEVICE_RELAY_PORT",
     "MC_STORE_DEVICE_RELAY_HOST_STAGING",
@@ -1453,6 +1596,17 @@ TEST(DeviceRelayConfigTest, ReadsRoundsInFlight) {
         EXPECT_EQ(config.staging_bytes, 0u) << bad;
         EXPECT_TRUE(config.strict) << bad;
     }
+    for (const char* name : kRelayVariables) unsetenv(name);
+}
+
+TEST(DeviceRelayConfigTest, ReadsDirect) {
+    for (const char* name : kRelayVariables) unsetenv(name);
+    setenv("MC_STORE_DEVICE_RELAY_SIZE_MB", "64", 1);
+    EXPECT_TRUE(DeviceRelayConfig::FromEnvironment().direct);
+    setenv("MC_STORE_DEVICE_RELAY_DIRECT", "0", 1);
+    EXPECT_FALSE(DeviceRelayConfig::FromEnvironment().direct);
+    setenv("MC_STORE_DEVICE_RELAY_DIRECT", "1", 1);
+    EXPECT_TRUE(DeviceRelayConfig::FromEnvironment().direct);
     for (const char* name : kRelayVariables) unsetenv(name);
 }
 

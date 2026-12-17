@@ -54,6 +54,14 @@ namespace mooncake::store {
 // Only the owner's side has to be host memory. A target in device memory of
 // the peer is never relayed: the device transport reaches it in one hop.
 //
+// With DeviceRelayOptions::direct (on by default), when that device memory
+// is registered with the transfer engine under a share handle the owner can
+// open, the owner moves its slot straight from or into it:
+//
+//   device buffer -> peer staging -> peer host segment
+//
+// which saves the copy into or out of a slot on the requester's side.
+//
 // A transfer larger than a slot goes in rounds of one slot each, and up to
 // DeviceRelayOptions::max_rounds_in_flight rounds of one operation run at
 // once, each in a slot of its own; the operation completes, or falls back,
@@ -123,6 +131,12 @@ struct DeviceRelayOptions {
     // operation whose transfers write the same bytes twice runs its rounds
     // one after the other, in order. 1 always does.
     size_t max_rounds_in_flight = 4;
+    // A round whose local buffers are device memory registered with the
+    // transfer engine under a share handle skips this client's slot: the
+    // peer moves its slot straight from or into those buffers over the
+    // device link, which saves a copy on this side and the slot. When the
+    // peer cannot open them, the round goes through a slot here as before.
+    bool direct = true;
     std::chrono::milliseconds rpc_timeout{60000};
     // How long a peer that failed, or has no relay, is left alone, and how
     // long what is known about a peer is trusted.
@@ -169,6 +183,13 @@ struct DeviceRelayStats {
     // operation that ran at once.
     uint64_t rounds = 0;
     uint64_t peak_rounds_in_flight = 0;
+    // Rounds done straight between the peer's slot and this client's
+    // buffers, and rounds done through a slot of this client.
+    uint64_t direct_rounds = 0;
+    uint64_t slot_rounds = 0;
+    // Requests of peers this client served straight from or into their
+    // buffers.
+    uint64_t served_direct_requests = 0;
     // Strict mode: transfers failed rather than handed to the transfer
     // engine, by reason.
     struct Refused {
@@ -250,6 +271,9 @@ class DeviceRelay {
         std::string rpc_endpoint;
         // Device buffers of the peer: targets inside them are not relayed.
         std::vector<std::pair<uint64_t, uint64_t>> device_ranges;
+        // Device buffers of the peer this client reaches over the device
+        // link: a direct request of the peer may name them.
+        std::vector<std::pair<uint64_t, uint64_t>> direct_ranges;
     };
     // Replaces the lookup in the transfer engine's segment descriptors.
     using PeerResolver =

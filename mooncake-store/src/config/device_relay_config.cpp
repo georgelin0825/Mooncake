@@ -108,6 +108,8 @@ DeviceRelayConfig DeviceRelayConfig::FromEnvironment() {
         return off();
     }
     config.rounds_in_flight = rounds;
+    config.direct =
+        Environ::ReadOr(Variables::MC_STORE_DEVICE_RELAY_DIRECT, true);
 
     const uint64_t port =
         Environ::ReadOr(Variables::MC_STORE_DEVICE_RELAY_PORT, uint64_t{0});

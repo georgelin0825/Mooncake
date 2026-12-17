@@ -1298,6 +1298,7 @@ void Client::InitDeviceRelay() {
     options.min_bytes = config.min_bytes;
     options.device_source = config.device_source;
     options.max_rounds_in_flight = config.rounds_in_flight;
+    options.direct = config.direct;
     options.strict = config.strict;
     options.host_staging = config.host_staging_devices > 0;
     options.peers = config.peers;

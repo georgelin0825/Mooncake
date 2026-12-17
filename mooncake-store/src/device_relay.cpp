@@ -47,7 +47,8 @@ namespace mooncake::store {
 namespace device_relay_detail {
 
 struct Range {
-    // Where the bytes sit in the requester's slot.
+    // Where the bytes sit in the requester's slot; for a direct request,
+    // their address in a buffer of the requester's segment.
     uint64_t staging_offset;
     // Address in a host segment of the owner.
     uint64_t address;
@@ -60,15 +61,22 @@ struct Request {
     uint64_t sequence;
     // True moves the requester's bytes into the owner's segment.
     bool write;
-    // The requester's transfer engine segment and its slot in there.
+    // The requester's transfer engine segment and its slot in there (0 for
+    // a direct request).
     std::string segment;
     uint64_t staging_address;
     std::vector<Range> ranges;
+    // The owner moves the bytes straight between its slot and the
+    // requester's buffers, which it opens over the device link.
+    bool direct = false;
 };
 
 struct Response {
     bool ok;
     std::string error;
+    // A direct request the owner cannot open the buffers of; nothing was
+    // moved, the requester sends it again through its slot.
+    bool direct_failed = false;
 };
 
 }  // namespace device_relay_detail
@@ -485,7 +493,9 @@ class DeviceRelay::Impl {
             LOG(INFO) << "Device relay rounds: " << s.rounds << " run, at most "
                       << s.peak_rounds_in_flight
                       << " of one operation at once (limit " << roundsInFlight()
-                      << ")";
+                      << "); " << s.direct_rounds << " direct, "
+                      << s.slot_rounds << " through a slot; served "
+                      << s.served_direct_requests << " direct requests";
         }
     }
 
@@ -600,6 +610,9 @@ class DeviceRelay::Impl {
         s.device_source_ops = device_source_ops_.load();
         s.rounds = rounds_.load();
         s.peak_rounds_in_flight = peak_rounds_in_flight_.load();
+        s.direct_rounds = direct_rounds_.load();
+        s.slot_rounds = slot_rounds_.load();
+        s.served_direct_requests = served_direct_requests_.load();
         auto refused = [this](Refusal reason) {
             return refused_[static_cast<size_t>(reason)].load();
         };
@@ -627,6 +640,11 @@ class DeviceRelay::Impl {
         leave(request.requester, request.sequence);
         if (response.ok) {
             ++served_requests_;
+            if (request.direct) ++served_direct_requests_;
+        } else if (response.direct_failed) {
+            // Not a failure: the requester goes through its slot instead.
+            VLOG(1) << "Device relay cannot serve " << request.segment
+                    << " directly: " << response.error;
         } else {
             ++rejected_requests_;
             LOG(WARNING) << "Device relay rejected a request from "
@@ -673,6 +691,9 @@ class DeviceRelay::Impl {
         std::optional<Peer> peer;
         // Failed recently: no relay to it until `expires`.
         bool suspended = false;
+        // Could not open this client's buffers for a direct request: rounds
+        // to it go through a slot until `expires`.
+        bool direct_refused = false;
         std::chrono::steady_clock::time_point expires;
     };
 
@@ -733,6 +754,9 @@ class DeviceRelay::Impl {
         size_t transfer = 0;
         std::vector<RoundPiece> pieces;
         uint64_t bytes = 0;
+        // Every local buffer of the round is one the peer may open: the
+        // round can skip this client's slot.
+        bool direct = false;
     };
 
     // An operation under way. Its rounds run on any worker, at most `bound`
@@ -858,6 +882,12 @@ class DeviceRelay::Impl {
         // to the requester as well. Host staging (tests only) has none.
         if (!options_.host_staging && !relayable(lookup(request.segment)))
             return {false, "no device link to " + request.segment};
+        // A direct request names buffers of the requester, which have to be
+        // device memory this side reaches. Host staging (tests only) reaches
+        // every registered buffer over the engine.
+        if (request.direct && !options_.host_staging &&
+            !directReachable(request))
+            return {false, "cannot open the requester's buffers", true};
         const SegmentHandle segment = engine_->openSegment(request.segment);
         if (segment == static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT))
             return {false, "cannot open segment " + request.segment};
@@ -926,15 +956,45 @@ class DeviceRelay::Impl {
         return response;
     }
 
+    static bool inside(const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
+                       uint64_t address, uint64_t length) {
+        for (const auto& [base, size] : ranges) {
+            if (address >= base && length <= size &&
+                address - base <= size - length)
+                return true;
+        }
+        return false;
+    }
+
+    // Whether every range of a direct request lies in a device buffer of the
+    // requester this client reaches over the device link. A miss looks the
+    // requester up afresh once: it may have registered the buffer since.
+    bool directReachable(const Request& request) {
+        auto covered = [&request](const CachedPeer& known) {
+            if (!known.peer) return false;
+            for (const auto& range : request.ranges) {
+                if (!inside(known.peer->direct_ranges, range.staging_offset,
+                            range.length))
+                    return false;
+            }
+            return true;
+        };
+        return covered(lookup(request.segment)) ||
+               covered(lookup(request.segment, /*fresh=*/true));
+    }
+
     // ---- requester: this client starts the transfer -----------------------
 
     // The peer's device buffers and relay service; an empty rpc_endpoint
     // when it runs no relay or this client has no device link to it.
-    std::optional<Peer> resolveFromSegment(const std::string& endpoint) {
+    // `fresh` fetches the segment's descriptor again.
+    std::optional<Peer> resolveFromSegment(const std::string& endpoint,
+                                           bool fresh) {
         const SegmentHandle segment = engine_->openSegment(endpoint);
         if (segment == static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT))
             return std::nullopt;
-        const auto desc = engine_->getMetadata()->getSegmentDescByID(segment);
+        const auto desc =
+            engine_->getMetadata()->getSegmentDescByID(segment, fresh);
         if (!desc) return std::nullopt;
         Peer peer;
         bool unlinked = false;
@@ -942,10 +1002,13 @@ class DeviceRelay::Impl {
             // Host buffers carry no share handle.
             if (buffer.shm_name.empty()) continue;
             peer.device_ranges.emplace_back(buffer.addr, buffer.length);
+            const bool linked = deviceLinked(*desc, buffer, segment_name_);
+            if (linked)
+                peer.direct_ranges.emplace_back(buffer.addr, buffer.length);
             if (!std::string_view(buffer.name)
                      .starts_with(kDeviceRelayLocationPrefix))
                 continue;
-            if (!deviceLinked(*desc, buffer, segment_name_)) {
+            if (!linked) {
                 unlinked = true;
                 continue;
             }
@@ -967,12 +1030,15 @@ class DeviceRelay::Impl {
         return peer;
     }
 
-    CachedPeer lookup(const std::string& endpoint) {
+    // `fresh` looks again even while what is known has not expired; it
+    // replaces what is known of the peer's memory and relay, not whether it
+    // is left alone.
+    CachedPeer lookup(const std::string& endpoint, bool fresh = false) {
         PeerResolver resolver;
         {
             std::lock_guard<std::mutex> lock(peers_mutex_);
             auto it = peers_.find(endpoint);
-            if (it != peers_.end() &&
+            if (!fresh && it != peers_.end() &&
                 std::chrono::steady_clock::now() < it->second.expires)
                 return it->second;
             resolver = resolver_;
@@ -980,9 +1046,15 @@ class DeviceRelay::Impl {
         // Not under the lock: opening a segment can go to the network.
         CachedPeer known;
         known.peer =
-            resolver ? resolver(endpoint) : resolveFromSegment(endpoint);
+            resolver ? resolver(endpoint) : resolveFromSegment(endpoint, fresh);
         known.expires = std::chrono::steady_clock::now() + options_.peer_retry;
         std::lock_guard<std::mutex> lock(peers_mutex_);
+        auto it = peers_.find(endpoint);
+        if (fresh && it != peers_.end() &&
+            std::chrono::steady_clock::now() < it->second.expires) {
+            it->second.peer = known.peer;
+            return it->second;
+        }
         peers_[endpoint] = known;
         return known;
     }
@@ -996,8 +1068,18 @@ class DeviceRelay::Impl {
         known.expires = std::chrono::steady_clock::now() + options_.peer_retry;
     }
 
+    // The peer cannot open this client's buffers: rounds to it go through a
+    // slot until what is known of it expires.
+    void refuseDirect(const std::string& endpoint) {
+        std::lock_guard<std::mutex> lock(peers_mutex_);
+        auto it = peers_.find(endpoint);
+        if (it != peers_.end()) it->second.direct_refused = true;
+    }
+
+    // `direct_refused`, for a direct request: the owner cannot open the
+    // buffers it names, and did nothing.
     Outcome call(const std::string& rpc_endpoint, const Request& request,
-                 Clients& clients) {
+                 Clients& clients, bool* direct_refused = nullptr) {
         auto& client = clients[rpc_endpoint];
         if (!client) {
             client = std::make_unique<coro_rpc::coro_rpc_client>(
@@ -1018,6 +1100,12 @@ class DeviceRelay::Impl {
                          << " failed: " << result.error().msg;
             clients.erase(rpc_endpoint);
             return Outcome::kUnknown;
+        }
+        if (!result->ok && result->direct_failed && direct_refused) {
+            VLOG(1) << "Device relay: " << rpc_endpoint
+                    << " cannot serve directly: " << result->error;
+            *direct_refused = true;
+            return Outcome::kRedo;
         }
         if (!result->ok) {
             LOG(WARNING) << "Device relay request refused by " << rpc_endpoint
@@ -1127,6 +1215,21 @@ class DeviceRelay::Impl {
         return false;
     }
 
+    // Whether [address, address + length) lies in one buffer this client
+    // registered with a share handle: device memory a peer may open. With
+    // host staging (tests only), in any registered buffer.
+    bool directLocal(const TransferMetadata::SegmentDesc& local,
+                     const void* address, uint64_t length) const {
+        const uint64_t begin = reinterpret_cast<uint64_t>(address);
+        for (const auto& buffer : local.buffers) {
+            if (begin < buffer.addr || length > buffer.length ||
+                begin - buffer.addr > buffer.length - length)
+                continue;
+            return options_.host_staging || !buffer.shm_name.empty();
+        }
+        return false;
+    }
+
     // Cuts an operation into rounds: what fits one slot, for one peer.
     std::shared_ptr<Job> plan(Operation op) {
         auto job = std::make_shared<Job>();
@@ -1140,12 +1243,24 @@ class DeviceRelay::Impl {
                 job->device_source = job->device_source || job->devices[i] >= 0;
             }
         }
+        // Device buffers a peer may open itself.
+        std::vector<char> direct(transfers.size(), 0);
+        if (options_.direct && job->device_source) {
+            const auto local =
+                engine_->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+            for (size_t i = 0; local && i < transfers.size(); ++i) {
+                direct[i] = job->devices[i] >= 0 &&
+                            directLocal(*local, transfers[i].local,
+                                        transfers[i].length);
+            }
+        }
         size_t index = 0;
         uint64_t done = 0;
         while (index < transfers.size()) {
             const std::string& endpoint = transfers[index].endpoint;
             Round round;
             round.transfer = index;
+            round.direct = true;
             while (index < transfers.size() &&
                    round.bytes < options_.slot_bytes &&
                    transfers[index].endpoint == endpoint) {
@@ -1157,6 +1272,7 @@ class DeviceRelay::Impl {
                         {round.bytes,
                          reinterpret_cast<uint64_t>(transfer.local) + done,
                          transfer.remote + done, take});
+                    round.direct = round.direct && direct[index];
                 }
                 round.bytes += take;
                 done += take;
@@ -1172,14 +1288,54 @@ class DeviceRelay::Impl {
         return job;
     }
 
-    // One round: a slot, the staging copies and the peer's part. A slot for
-    // every round rather than for the operation, so that one large transfer
-    // goes over all devices too; a device buffer keeps to its own device
-    // while that has a slot free.
+    // A round straight between the peer's slot and this client's buffers,
+    // which the peer opens over the device link: no slot and no copy here.
+    // `refused` when the peer cannot open them; nothing moved then.
+    Outcome directRound(const Job& job, const Round& round,
+                        const std::string& endpoint, const Peer& peer,
+                        Clients& clients, bool& refused) {
+        Request request{requester_, ++sequence_, job.op.write, segment_name_,
+                        0,          {},          true};
+        request.ranges.reserve(round.pieces.size());
+        for (const auto& piece : round.pieces)
+            request.ranges.push_back({piece.local, piece.remote, piece.length});
+        Outcome outcome = call(peer.rpc_endpoint, request, clients, &refused);
+        if (refused) return Outcome::kRedo;
+        if (outcome == Outcome::kUnknown &&
+            fencePeer(peer.rpc_endpoint, request.sequence))
+            outcome = Outcome::kRedo;
+        if (outcome == Outcome::kUnknown) {
+            // No slot to retire: the buffers are the caller's, and the
+            // operation fails as a transfer engine transfer that timed out
+            // would.
+            LOG(ERROR) << "Device relay lost the outcome of a direct request "
+                          "to "
+                       << peer.rpc_endpoint
+                       << ": the peer may still reach the buffers it names";
+        }
+        if (outcome != Outcome::kDone) suspend(endpoint);
+        return outcome;
+    }
+
+    // One round. Directly when its buffers allow it and the peer can open
+    // them; else through a slot here: the staging copies and the peer's
+    // part. A slot for every round rather than for the operation, so that
+    // one large transfer goes over all devices too; a device buffer keeps
+    // to its own device while that has a slot free.
     Outcome runRound(const Job& job, const Round& round, Clients& clients) {
         const std::string& endpoint = job.op.transfers[round.transfer].endpoint;
         const CachedPeer known = lookup(endpoint);
         if (!relayable(known)) return Outcome::kRedo;
+        if (round.direct && !known.direct_refused) {
+            bool refused = false;
+            const Outcome outcome = directRound(job, round, endpoint,
+                                                *known.peer, clients, refused);
+            if (!refused) {
+                if (outcome == Outcome::kDone) ++direct_rounds_;
+                return outcome;
+            }
+            refuseDirect(endpoint);
+        }
         const auto slot =
             outbound_.acquire(slotDevice(job.devices[round.transfer]));
         if (!slot) return Outcome::kRedo;
@@ -1211,8 +1367,10 @@ class DeviceRelay::Impl {
         } else {
             outbound_.release(*slot);
         }
-        if (outcome == Outcome::kDone)
+        if (outcome == Outcome::kDone) {
             device_bytes_[slot->device] += round.bytes;
+            ++slot_rounds_;
+        }
         return outcome;
     }
 
@@ -1369,6 +1527,9 @@ class DeviceRelay::Impl {
     std::atomic<uint64_t> device_source_ops_{0};
     std::atomic<uint64_t> rounds_{0};
     std::atomic<uint64_t> peak_rounds_in_flight_{0};
+    std::atomic<uint64_t> direct_rounds_{0};
+    std::atomic<uint64_t> slot_rounds_{0};
+    std::atomic<uint64_t> served_direct_requests_{0};
     std::array<std::atomic<uint64_t>, kRefusals> refused_{};
     // When a refusal was last logged, by reason; 0 for never.
     std::array<std::atomic<int64_t>, kRefusals> last_refusal_log_ms_{};
