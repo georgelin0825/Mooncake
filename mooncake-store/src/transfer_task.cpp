@@ -1300,6 +1300,26 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
         operation_count += all_slices[i].size();
     }
 
+    if (!use_local_memcpy && replicas.size() > 1) {
+        std::vector<BatchPath> paths;
+        paths.reserve(replicas.size());
+        for (size_t i = 0; i < replicas.size(); ++i) {
+            const auto& handle =
+                replicas[i].get_memory_descriptor().buffer_descriptor;
+            if (canUseLocalMemcpy(handle.transport_endpoint_)) {
+                paths.push_back(BatchPath::kLocalMemcpy);
+            } else if (relayEligible({&handle, &all_slices[i], 0})) {
+                paths.push_back(BatchPath::kDeviceRelay);
+            } else {
+                paths.push_back(BatchPath::kEngine);
+            }
+        }
+        if (std::adjacent_find(paths.begin(), paths.end(),
+                               std::not_equal_to<>()) != paths.end())
+            return submitBatchByPath(replicas, all_slices, paths, op_code,
+                                     intent);
+    }
+
     if (!use_local_memcpy && device_relay_) {
         std::vector<DeviceRelayPart> parts;
         parts.reserve(replicas.size());
@@ -2015,6 +2035,107 @@ void TransferSubmitter::setDeviceRelay(
     device_relay_ = std::move(relay);
 }
 
+bool TransferSubmitter::relayEligible(const DeviceRelayPart& part) const {
+    if (tent_engine_ || !device_relay_) return false;
+    uint64_t length = 0;
+    for (const auto& slice : *part.slices) {
+        // The engine path decides what a slice without memory means.
+        if (!slice.ptr) return false;
+        length += slice.size;
+    }
+    return device_relay_->eligible(
+        part.handle->transport_endpoint_,
+        static_cast<uint64_t>(part.handle->buffer_address_) + part.offset,
+        length, *part.slices);
+}
+
+namespace {
+
+// The batches one batch was cut into, completing as one: with the first
+// error any of them reports.
+class SplitBatchOperationState final : public OperationState {
+   public:
+    SplitBatchOperationState(std::vector<TransferFuture> parts,
+                             TransferStrategy strategy)
+        : parts_(std::move(parts)), strategy_(strategy) {}
+
+    bool is_completed() override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (result_.has_value()) return true;
+        }
+        for (const auto& part : parts_) {
+            if (!part.isReady()) return false;
+        }
+        collect();
+        return true;
+    }
+
+    TransferStrategy get_strategy() const override { return strategy_; }
+
+    void wait_for_completion() override { collect(); }
+
+   private:
+    void collect() {
+        std::lock_guard<std::mutex> collecting(collect_mutex_);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (result_.has_value()) return;
+        }
+        ErrorCode result = ErrorCode::OK;
+        for (auto& part : parts_) {
+            const ErrorCode part_result = part.get();
+            if (result == ErrorCode::OK) result = part_result;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            result_ = result;
+        }
+        cv_.notify_all();
+    }
+
+    std::vector<TransferFuture> parts_;
+    const TransferStrategy strategy_;
+    std::mutex collect_mutex_;
+};
+
+}  // namespace
+
+std::optional<TransferFuture> TransferSubmitter::submitBatchByPath(
+    const std::vector<Replica::Descriptor>& replicas,
+    const std::vector<std::vector<Slice>>& all_slices,
+    const std::vector<BatchPath>& paths, TransferRequest::OpCode op_code,
+    TransferIntent intent) {
+    std::vector<TransferFuture> parts;
+    for (const BatchPath path : {BatchPath::kLocalMemcpy,
+                                 BatchPath::kDeviceRelay, BatchPath::kEngine}) {
+        std::vector<Replica::Descriptor> group;
+        std::vector<std::vector<Slice>> group_slices;
+        for (size_t i = 0; i < replicas.size(); ++i) {
+            if (paths[i] != path) continue;
+            group.push_back(replicas[i]);
+            group_slices.push_back(all_slices[i]);
+        }
+        if (group.empty()) continue;
+        // Each group takes a single path, so this does not cut it again
+        // (unless the relay changed its mind meanwhile, which only cuts a
+        // smaller batch).
+        auto future = submit_batch(group, group_slices, op_code, intent);
+        if (!future) {
+            // What went already uses the caller's memory until it is done.
+            for (auto& part : parts) (void)part.get();
+            return std::nullopt;
+        }
+        parts.push_back(std::move(*future));
+    }
+    if (parts.empty()) return std::nullopt;
+    VLOG(1) << "Batch of " << replicas.size() << " replicas cut into "
+            << parts.size() << " batches by path";
+    const TransferStrategy strategy = parts.front().strategy();
+    return TransferFuture(
+        std::make_shared<SplitBatchOperationState>(std::move(parts), strategy));
+}
+
 std::optional<TransferFuture> TransferSubmitter::submitDeviceRelay(
     const std::vector<DeviceRelayPart>& parts, TransferRequest::OpCode op_code,
     TransferIntent intent) {
@@ -2022,18 +2143,11 @@ std::optional<TransferFuture> TransferSubmitter::submitDeviceRelay(
 
     std::vector<store::DeviceRelayTransfer> transfers;
     for (const auto& part : parts) {
+        // All of it or none: a relayed transfer is redone as a whole.
+        if (!relayEligible(part)) return std::nullopt;
         const std::string& endpoint = part.handle->transport_endpoint_;
         const uint64_t remote =
             static_cast<uint64_t>(part.handle->buffer_address_) + part.offset;
-        uint64_t length = 0;
-        for (const auto& slice : *part.slices) {
-            // The engine path decides what a slice without memory means.
-            if (!slice.ptr) return std::nullopt;
-            length += slice.size;
-        }
-        // All of it or none: a relayed transfer is redone as a whole.
-        if (!device_relay_->eligible(endpoint, remote, length, *part.slices))
-            return std::nullopt;
         uint64_t offset = 0;
         for (const auto& slice : *part.slices) {
             transfers.push_back(

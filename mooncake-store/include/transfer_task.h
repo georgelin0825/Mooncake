@@ -852,6 +852,19 @@ class TransferSubmitter {
     std::optional<TransferFuture> submitDeviceRelay(
         const std::vector<DeviceRelayPart>& parts,
         TransferRequest::OpCode op_code, TransferIntent intent);
+    // Whether the relay takes `part` as a whole.
+    bool relayEligible(const DeviceRelayPart& part) const;
+
+    // The path each replica of a batch takes. A batch whose replicas take
+    // different paths (a client's own segment, another host's DRAM through
+    // the relay, device memory over the device transport) is cut into one
+    // batch per path.
+    enum class BatchPath { kLocalMemcpy = 0, kDeviceRelay = 1, kEngine = 2 };
+    std::optional<TransferFuture> submitBatchByPath(
+        const std::vector<Replica::Descriptor>& replicas,
+        const std::vector<std::vector<Slice>>& all_slices,
+        const std::vector<BatchPath>& paths, TransferRequest::OpCode op_code,
+        TransferIntent intent);
 };
 
 }  // namespace mooncake

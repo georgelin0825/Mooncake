@@ -620,11 +620,24 @@ class DeviceRelaySubmitterTest : public DeviceRelayTest {
     }
 
     Replica::Descriptor replica(size_t offset, size_t size) const {
+        return replicaAt(owner.name, remote(offset), size);
+    }
+
+    // A replica in this client's own segment, which the submitter copies by
+    // itself.
+    Replica::Descriptor ownReplica(size_t offset, size_t size) const {
+        return replicaAt(requester.name,
+                         reinterpret_cast<uint64_t>(requester.region) + offset,
+                         size);
+    }
+
+    static Replica::Descriptor replicaAt(const std::string& endpoint,
+                                         uint64_t address, size_t size) {
         MemoryDescriptor memory;
         memory.buffer_descriptor.size_ = size;
-        memory.buffer_descriptor.buffer_address_ = remote(offset);
+        memory.buffer_descriptor.buffer_address_ = address;
         memory.buffer_descriptor.protocol_ = "tcp";
-        memory.buffer_descriptor.transport_endpoint_ = owner.name;
+        memory.buffer_descriptor.transport_endpoint_ = endpoint;
         Replica::Descriptor descriptor;
         descriptor.descriptor_variant = memory;
         descriptor.status = ReplicaStatus::COMPLETE;
@@ -706,6 +719,85 @@ TEST_F(DeviceRelaySubmitterTest, RejectedTransferFinishesOnTheEngine) {
     ASSERT_EQ(get->get(), ErrorCode::OK);
     EXPECT_EQ(back, data);
     EXPECT_EQ(owner.relay->stats().rejected_requests, 1u);
+}
+
+// Tiered placement spreads the replicas of one batch: this client's own
+// segment, a host segment of the peer, device memory of the peer. Each part
+// takes its own path and the batch completes as one.
+TEST_F(DeviceRelaySubmitterTest, MixedBatchTakesEachReplicaItsOwnWay) {
+    startSubmitter();
+    // The upper half of the peer's region stands for its device memory,
+    // which the device transport reaches in one hop.
+    requester.relay->setPeerResolver(
+        [this](const std::string& peer) -> std::optional<DeviceRelay::Peer> {
+            if (peer != owner.name) return std::nullopt;
+            return DeviceRelay::Peer{owner.relay->endpoint(),
+                                     {{remote(kRegion / 2), kRegion / 2}}};
+        });
+    auto own = pattern(5000, 51), dram = pattern(kSlot + 7, 52),
+         hbm = pattern(3000, 53);
+    std::vector<Replica::Descriptor> replicas{ownReplica(100, own.size()),
+                                              replica(0, dram.size()),
+                                              replica(kRegion / 2, hbm.size())};
+    std::vector<std::vector<Slice>> slices{{{own.data(), own.size()}},
+                                           {{dram.data(), dram.size()}},
+                                           {{hbm.data(), hbm.size()}}};
+    auto put =
+        submitter->submit_batch(replicas, slices, TransferRequest::WRITE);
+    ASSERT_TRUE(put);
+    ASSERT_EQ(put->get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(requester.region + 100, own.data(), own.size()), 0);
+    EXPECT_EQ(std::memcmp(owner.region, dram.data(), dram.size()), 0);
+    EXPECT_EQ(std::memcmp(owner.region + kRegion / 2, hbm.data(), hbm.size()),
+              0);
+    // Only the peer's host memory went through the relay.
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 1u);
+    EXPECT_EQ(requester.relay->stats().relayed_bytes, dram.size());
+
+    std::vector<char> own2(own.size()), dram2(dram.size()), hbm2(hbm.size());
+    std::vector<std::vector<Slice>> out{{{own2.data(), own2.size()}},
+                                        {{dram2.data(), dram2.size()}},
+                                        {{hbm2.data(), hbm2.size()}}};
+    auto get = submitter->submit_batch(replicas, out, TransferRequest::READ);
+    ASSERT_TRUE(get);
+    ASSERT_EQ(get->get(), ErrorCode::OK);
+    EXPECT_EQ(own2, own);
+    EXPECT_EQ(dram2, dram);
+    EXPECT_EQ(hbm2, hbm);
+    auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.relayed_ops, 2u);
+    EXPECT_EQ(stats.relayed_bytes, 2 * dram.size());
+    EXPECT_EQ(stats.fallback_ops, 0u);
+
+    // Alone, a replica in the peer's device memory goes to the engine.
+    std::vector<char> hbm3(hbm.size());
+    std::vector<Slice> single{{hbm3.data(), hbm3.size()}};
+    auto direct = submitter->submit(replica(kRegion / 2, hbm.size()), single,
+                                    TransferRequest::READ);
+    ASSERT_TRUE(direct);
+    EXPECT_EQ(direct->strategy(), TransferStrategy::TRANSFER_ENGINE);
+    ASSERT_EQ(direct->get(), ErrorCode::OK);
+    EXPECT_EQ(hbm3, hbm);
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 2u);
+}
+
+// A batch whose replicas all take one path stays one batch.
+TEST_F(DeviceRelaySubmitterTest, BatchOnOnePathIsNotCut) {
+    startSubmitter();
+    auto own = pattern(4000, 54), more = pattern(5000, 55);
+    std::vector<Replica::Descriptor> replicas{ownReplica(0, own.size()),
+                                              ownReplica(8192, more.size())};
+    std::vector<std::vector<Slice>> slices{{{own.data(), own.size()}},
+                                           {{more.data(), more.size()}}};
+    auto put =
+        submitter->submit_batch(replicas, slices, TransferRequest::WRITE);
+    ASSERT_TRUE(put);
+    EXPECT_EQ(put->strategy(), TransferStrategy::LOCAL_MEMCPY);
+    ASSERT_EQ(put->get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(requester.region, own.data(), own.size()), 0);
+    EXPECT_EQ(std::memcmp(requester.region + 8192, more.data(), more.size()),
+              0);
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 0u);
 }
 
 TEST(DeviceRelayConfigTest, ReadsTheEnvironment) {
