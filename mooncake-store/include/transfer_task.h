@@ -26,6 +26,8 @@ namespace mooncake {
 
 namespace store {
 class DeviceRelay;
+enum class DeviceRelayRoute;
+enum class DeviceRelayRefusal;
 }  // namespace store
 
 /**
@@ -852,8 +854,14 @@ class TransferSubmitter {
     std::optional<TransferFuture> submitDeviceRelay(
         const std::vector<DeviceRelayPart>& parts,
         TransferRequest::OpCode op_code, TransferIntent intent);
-    // Whether the relay takes `part` as a whole.
-    bool relayEligible(const DeviceRelayPart& part) const;
+    // Where `part` goes as a whole: the relay, the engine, or with the
+    // strict relay nowhere (`reason` says why).
+    store::DeviceRelayRoute relayRoute(const DeviceRelayPart& part,
+                                       store::DeviceRelayRefusal* reason) const;
+    // A transfer the strict relay fails: counted, logged, and done with
+    // UNAVAILABLE_IN_CURRENT_MODE.
+    TransferFuture refusedTransfer(store::DeviceRelayRefusal reason,
+                                   const std::string& endpoint);
 
     // The path each replica of a batch takes. A batch whose replicas take
     // different paths (a client's own segment, another host's DRAM through

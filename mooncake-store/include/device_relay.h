@@ -113,6 +113,13 @@ struct DeviceRelayOptions {
     // How long a peer that failed, or has no relay, is left alone, and how
     // long what is known about a peer is trusted.
     std::chrono::milliseconds peer_retry{30000};
+    // Host memory of another host goes through the relay or not at all:
+    // what the relay cannot take, or gives up on, fails with
+    // UNAVAILABLE_IN_CURRENT_MODE instead of going to the transfer engine,
+    // which could carry it over the network. This process's own segments,
+    // peers on this host and device memory of peers keep their paths.
+    // min_bytes does not apply.
+    bool strict = false;
 };
 
 // `length` bytes between `local` and address `remote` of the segment
@@ -136,12 +143,54 @@ struct DeviceRelayStats {
     uint64_t retired_slots = 0;
     // Relayed operations whose local buffers were device memory.
     uint64_t device_source_ops = 0;
+    // Strict mode: transfers failed rather than handed to the transfer
+    // engine, by reason.
+    struct Refused {
+        // The relay is not running, or has no staging slot left.
+        uint64_t relay_stopped = 0;
+        // The peer runs no relay, cannot be reached, or has no device link.
+        uint64_t no_peer_relay = 0;
+        // The peer failed recently and is left alone for a while.
+        uint64_t peer_suspended = 0;
+        // A local buffer the relay does not carry: device memory with
+        // device_source off, or memory of no device of this process.
+        uint64_t device_source = 0;
+        // The relay gave up on it.
+        uint64_t relay_failed = 0;
+        // No endpoint, or a slice without memory.
+        uint64_t other = 0;
+
+        uint64_t total() const {
+            return relay_stopped + no_peer_relay + peer_suspended +
+                   device_source + relay_failed + other;
+        }
+    } refused;
     // Bytes staged on each device, for either role.
     struct Device {
         int32_t device_id = 0;
         uint64_t bytes = 0;
     };
     std::vector<Device> devices;
+};
+
+enum class DeviceRelayRoute {
+    kRelay,
+    // The transfer engine: device memory of the peer, a peer on this host,
+    // this process, or (without strict mode) whatever the relay does not
+    // take.
+    kEngine,
+    // Strict mode: host memory of another host the relay cannot take.
+    kRefuse,
+};
+
+// Why the relay does not take a transfer; see DeviceRelayStats::Refused.
+enum class DeviceRelayRefusal {
+    kRelayStopped,
+    kNoPeerRelay,
+    kPeerSuspended,
+    kDeviceSource,
+    kRelayFailed,
+    kOther,
 };
 
 class DeviceRelay {
@@ -181,14 +230,25 @@ class DeviceRelay {
         std::function<std::optional<Peer>(const std::string& endpoint)>;
     void setPeerResolver(PeerResolver resolver);
 
-    // Whether a transfer between `slices` and [remote, remote + length) of
-    // `endpoint` can be relayed.
+    // Where a transfer between `slices` and [remote, remote + length) of
+    // `endpoint` goes.
+    using Route = DeviceRelayRoute;
+    using Refusal = DeviceRelayRefusal;
+    // `reason` tells why the relay does not take it, when it does not.
+    Route route(const std::string& endpoint, uint64_t remote, uint64_t length,
+                const std::vector<Slice>& slices, Refusal* reason = nullptr);
+    // route() == Route::kRelay.
     bool eligible(const std::string& endpoint, uint64_t remote, uint64_t length,
                   const std::vector<Slice>& slices);
+    bool strict() const;
+    // Counts a transfer failed for strict mode, and logs it at a bounded
+    // rate.
+    void refuse(Refusal reason, const std::string& endpoint);
 
     // Runs the transfers in order. `fallback` redoes all of them on the
     // transfer engine when the relay gives up, which it only does once the
-    // peer has stopped touching the memory involved.
+    // peer has stopped touching the memory involved. In strict mode it is
+    // not run: the operation fails with UNAVAILABLE_IN_CURRENT_MODE.
     using Fallback = std::function<ErrorCode()>;
     std::shared_ptr<OperationState> submit(
         std::vector<DeviceRelayTransfer> transfers,

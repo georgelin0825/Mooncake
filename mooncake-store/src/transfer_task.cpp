@@ -1308,10 +1308,19 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
                 replicas[i].get_memory_descriptor().buffer_descriptor;
             if (canUseLocalMemcpy(handle.transport_endpoint_)) {
                 paths.push_back(BatchPath::kLocalMemcpy);
-            } else if (relayEligible({&handle, &all_slices[i], 0})) {
-                paths.push_back(BatchPath::kDeviceRelay);
-            } else {
-                paths.push_back(BatchPath::kEngine);
+                continue;
+            }
+            store::DeviceRelayRefusal reason{};
+            switch (relayRoute({&handle, &all_slices[i], 0}, &reason)) {
+                case store::DeviceRelayRoute::kRelay:
+                    paths.push_back(BatchPath::kDeviceRelay);
+                    break;
+                case store::DeviceRelayRoute::kEngine:
+                    paths.push_back(BatchPath::kEngine);
+                    break;
+                case store::DeviceRelayRoute::kRefuse:
+                    // Nothing of the batch has moved yet.
+                    return refusedTransfer(reason, handle.transport_endpoint_);
             }
         }
         if (std::adjacent_find(paths.begin(), paths.end(),
@@ -1789,6 +1798,15 @@ TransferSubmitter::submit_batch_get_offload_object(
         return std::nullopt;
     }
 
+    // The offload buffer is host memory of its owner, which this path does
+    // not relay: with the strict relay, it only reads this host's.
+    if (!use_local_memcpy && device_relay_ && device_relay_->strict()) {
+        store::DeviceRelayRefusal reason = store::DeviceRelayRefusal::kOther;
+        if (device_relay_->route(transfer_engine_addr, 0, 0, {}, &reason) !=
+            store::DeviceRelayRoute::kEngine)
+            return refusedTransfer(reason, transfer_engine_addr);
+    }
+
     std::vector<TransferRequest> requests;
     std::vector<MemcpyOperation> operations;
     constexpr uint64_t kMaxAddress = std::numeric_limits<uint64_t>::max();
@@ -2035,18 +2053,48 @@ void TransferSubmitter::setDeviceRelay(
     device_relay_ = std::move(relay);
 }
 
-bool TransferSubmitter::relayEligible(const DeviceRelayPart& part) const {
-    if (tent_engine_ || !device_relay_) return false;
+store::DeviceRelayRoute TransferSubmitter::relayRoute(
+    const DeviceRelayPart& part, store::DeviceRelayRefusal* reason) const {
+    using store::DeviceRelayRoute;
+    if (tent_engine_ || !device_relay_) return DeviceRelayRoute::kEngine;
     uint64_t length = 0;
     for (const auto& slice : *part.slices) {
-        // The engine path decides what a slice without memory means.
-        if (!slice.ptr) return false;
+        // The engine path decides what a slice without memory means, unless
+        // the strict relay keeps the engine out.
+        if (!slice.ptr) {
+            if (reason) *reason = store::DeviceRelayRefusal::kOther;
+            return device_relay_->strict() ? DeviceRelayRoute::kRefuse
+                                           : DeviceRelayRoute::kEngine;
+        }
         length += slice.size;
     }
-    return device_relay_->eligible(
+    return device_relay_->route(
         part.handle->transport_endpoint_,
         static_cast<uint64_t>(part.handle->buffer_address_) + part.offset,
-        length, *part.slices);
+        length, *part.slices, reason);
+}
+
+namespace {
+
+// Done before it started: the strict relay refused it.
+class RefusedOperationState final : public OperationState {
+   public:
+    RefusedOperationState() {
+        result_ = ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
+    }
+    bool is_completed() override { return true; }
+    TransferStrategy get_strategy() const override {
+        return TransferStrategy::DEVICE_RELAY;
+    }
+    void wait_for_completion() override {}
+};
+
+}  // namespace
+
+TransferFuture TransferSubmitter::refusedTransfer(
+    store::DeviceRelayRefusal reason, const std::string& endpoint) {
+    device_relay_->refuse(reason, endpoint);
+    return TransferFuture(std::make_shared<RefusedOperationState>());
 }
 
 namespace {
@@ -2139,12 +2187,29 @@ std::optional<TransferFuture> TransferSubmitter::submitBatchByPath(
 std::optional<TransferFuture> TransferSubmitter::submitDeviceRelay(
     const std::vector<DeviceRelayPart>& parts, TransferRequest::OpCode op_code,
     TransferIntent intent) {
-    if (tent_engine_ || parts.empty()) return std::nullopt;
+    if (tent_engine_ || parts.empty() || !device_relay_) return std::nullopt;
+
+    // All of it or none: a relayed transfer is redone as a whole. A part
+    // the strict relay refuses fails all of it, before any goes to the
+    // engine.
+    bool relay = true;
+    for (const auto& part : parts) {
+        store::DeviceRelayRefusal reason{};
+        switch (relayRoute(part, &reason)) {
+            case store::DeviceRelayRoute::kRelay:
+                break;
+            case store::DeviceRelayRoute::kEngine:
+                relay = false;
+                break;
+            case store::DeviceRelayRoute::kRefuse:
+                return refusedTransfer(reason,
+                                       part.handle->transport_endpoint_);
+        }
+    }
+    if (!relay) return std::nullopt;
 
     std::vector<store::DeviceRelayTransfer> transfers;
     for (const auto& part : parts) {
-        // All of it or none: a relayed transfer is redone as a whole.
-        if (!relayEligible(part)) return std::nullopt;
         const std::string& endpoint = part.handle->transport_endpoint_;
         const uint64_t remote =
             static_cast<uint64_t>(part.handle->buffer_address_) + part.offset;

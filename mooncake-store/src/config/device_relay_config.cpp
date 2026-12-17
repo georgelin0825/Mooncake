@@ -32,6 +32,15 @@ DeviceRelayConfig DeviceRelayConfig::FromEnvironment() {
     using Variables = DeviceRelayEnvironmentVariables;
     constexpr uint64_t kMiB = 1ull << 20;
     DeviceRelayConfig config;
+    // Strictness outlives everything else: a relay left off by a bad
+    // setting must not let host memory of other hosts go to the network.
+    config.strict =
+        Environ::ReadOr(Variables::MC_STORE_DEVICE_RELAY_STRICT, false);
+    auto off = [strict = config.strict] {
+        DeviceRelayConfig config;
+        config.strict = strict;
+        return config;
+    };
     const uint64_t size_mb =
         Environ::ReadOr(Variables::MC_STORE_DEVICE_RELAY_SIZE_MB, uint64_t{0});
     if (size_mb == 0) return config;
@@ -57,7 +66,7 @@ DeviceRelayConfig DeviceRelayConfig::FromEnvironment() {
             LOG(WARNING) << "MC_STORE_DEVICE_RELAY_DEVICES=" << devices
                          << " is not a list of device ids, device relay "
                             "stays off";
-            return DeviceRelayConfig();
+            return off();
         }
         config.devices = std::move(*parsed);
     }
@@ -65,8 +74,8 @@ DeviceRelayConfig DeviceRelayConfig::FromEnvironment() {
         Environ::ReadOr(Variables::MC_STORE_DEVICE_RELAY_SAME_HOST, false);
     config.min_bytes = Environ::ReadOr(
         Variables::MC_STORE_DEVICE_RELAY_MIN_BYTES, uint64_t{0});
-    config.device_source = Environ::ReadOr(
-        Variables::MC_STORE_DEVICE_RELAY_DEVICE_SOURCE, true);
+    config.device_source =
+        Environ::ReadOr(Variables::MC_STORE_DEVICE_RELAY_DEVICE_SOURCE, true);
     return config;
 }
 

@@ -734,6 +734,117 @@ TEST_F(DeviceRelayTest, SlotMovesOnOnlyAfterItsCopy) {
     EXPECT_EQ(fallbacks, 0);
 }
 
+TEST_F(DeviceRelayTest, StrictRelayFailsInsteadOfFallingBack) {
+    DeviceRelayOptions options;
+    options.strict = true;
+    start(options);
+    auto data = pattern(4096, 61);
+    // The owner refuses: there is no fallback to run.
+    owner.relay->removeRegion(owner.region);
+    EXPECT_EQ(run({{owner.name, data.data(), remote(0), 4096}},
+                  TransferRequest::WRITE),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(fallbacks, 0);
+    EXPECT_EQ(std::vector<char>(owner.region, owner.region + 4096),
+              std::vector<char>(4096, 0));
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.fallback_ops, 0u);
+    EXPECT_EQ(stats.failed_ops, 1u);
+    EXPECT_EQ(stats.refused.relay_failed, 1u);
+    EXPECT_EQ(stats.refused.total(), 1u);
+}
+
+TEST_F(DeviceRelayTest, StrictRelayRoutes) {
+    using Route = DeviceRelay::Route;
+    using Refusal = DeviceRelay::Refusal;
+    DeviceRelayOptions options;
+    options.strict = true;
+    // Does not apply in strict mode.
+    options.min_bytes = 1 << 20;
+    // Device memory is not carried here.
+    options.device_source = false;
+    start(options);
+    std::vector<char> data(4096);
+    const std::vector<Slice> slices{{data.data(), data.size()}};
+    Refusal why{};
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices),
+              Route::kRelay);
+    // This process's own segment.
+    EXPECT_EQ(requester.relay->route(requester.name, remote(0), 4096, slices),
+              Route::kEngine);
+    // A peer that cannot be reached.
+    EXPECT_EQ(
+        requester.relay->route("127.0.0.1:1", remote(0), 4096, slices, &why),
+        Route::kRefuse);
+    EXPECT_EQ(why, Refusal::kNoPeerRelay);
+    EXPECT_EQ(requester.relay->route("", remote(0), 4096, slices, &why),
+              Route::kRefuse);
+    EXPECT_EQ(why, Refusal::kOther);
+    // A device buffer, with device_source off.
+    requester.staging->device_address = data.data();
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices, &why),
+              Route::kRefuse);
+    EXPECT_EQ(why, Refusal::kDeviceSource);
+    requester.staging->device_address = nullptr;
+
+    // A peer without a relay: its device memory is reachable, its host
+    // memory is not.
+    requester.relay->setPeerResolver(
+        [this](const std::string&) -> std::optional<DeviceRelay::Peer> {
+            return DeviceRelay::Peer{"", {{remote(8192), 4096}}};
+        });
+    EXPECT_EQ(requester.relay->route(owner.name, remote(8192), 4096, slices),
+              Route::kEngine);
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices, &why),
+              Route::kRefuse);
+    EXPECT_EQ(why, Refusal::kNoPeerRelay);
+
+    // A peer that failed is left alone for a while.
+    connect(requester, owner);
+    owner.relay->removeRegion(owner.region);
+    EXPECT_EQ(run({{owner.name, data.data(), remote(0), 4096}},
+                  TransferRequest::WRITE),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices, &why),
+              Route::kRefuse);
+    EXPECT_EQ(why, Refusal::kPeerSuspended);
+
+    // A stopped relay takes nothing, and device memory stays reachable.
+    requester.relay->setPeerResolver(
+        [this](const std::string&) -> std::optional<DeviceRelay::Peer> {
+            return DeviceRelay::Peer{owner.relay->endpoint(),
+                                     {{remote(8192), 4096}}};
+        });
+    requester.relay->stop();
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices, &why),
+              Route::kRefuse);
+    EXPECT_EQ(why, Refusal::kRelayStopped);
+    EXPECT_EQ(requester.relay->route(owner.name, remote(8192), 4096, slices),
+              Route::kEngine);
+    // Nothing is counted until a transfer is failed for it.
+    EXPECT_EQ(requester.relay->stats().refused.no_peer_relay, 0u);
+    requester.relay->refuse(Refusal::kNoPeerRelay, owner.name);
+    EXPECT_EQ(requester.relay->stats().refused.no_peer_relay, 1u);
+}
+
+TEST_F(DeviceRelayTest, WithoutStrictTheEngineTakesWhatTheRelayDoesNot) {
+    using Route = DeviceRelay::Route;
+    start();
+    std::vector<char> data(4096);
+    const std::vector<Slice> slices{{data.data(), data.size()}};
+    requester.relay->setPeerResolver(
+        [](const std::string&) -> std::optional<DeviceRelay::Peer> {
+            return DeviceRelay::Peer{"", {}};
+        });
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices),
+              Route::kEngine);
+    EXPECT_EQ(requester.relay->route("", remote(0), 4096, slices),
+              Route::kEngine);
+    requester.relay->stop();
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices),
+              Route::kEngine);
+}
+
 // The submitter sends eligible transfers through the relay and the rest, or
 // what the relay gives up on, through the transfer engine.
 class DeviceRelaySubmitterTest : public DeviceRelayTest {
@@ -741,8 +852,8 @@ class DeviceRelaySubmitterTest : public DeviceRelayTest {
     std::shared_ptr<StorageBackend> backend;
     std::unique_ptr<TransferSubmitter> submitter;
 
-    void startSubmitter() {
-        start();
+    void startSubmitter(DeviceRelayOptions options = {}) {
+        start(options);
         submitter = std::make_unique<TransferSubmitter>(
             *requester.engine, backend, requester.name);
         submitter->setDeviceRelay(requester.relay);
@@ -935,6 +1046,90 @@ TEST_F(DeviceRelaySubmitterTest, BatchOnOnePathIsNotCut) {
     EXPECT_EQ(requester.relay->stats().relayed_ops, 0u);
 }
 
+// The peer runs no relay: its host memory is only reachable through the
+// engine, and its device memory directly.
+DeviceRelay::PeerResolver NoRelayAt(const std::string& name,
+                                    uint64_t device_base,
+                                    uint64_t device_size) {
+    return [=](const std::string& peer) -> std::optional<DeviceRelay::Peer> {
+        if (peer != name) return std::nullopt;
+        return DeviceRelay::Peer{"", {{device_base, device_size}}};
+    };
+}
+
+TEST_F(DeviceRelaySubmitterTest, StrictRelayKeepsHostMemoryOffTheEngine) {
+    DeviceRelayOptions options;
+    options.strict = true;
+    startSubmitter(options);
+    requester.relay->setPeerResolver(
+        NoRelayAt(owner.name, remote(kRegion / 2), kRegion / 2));
+    auto data = pattern(5000, 62);
+    const std::vector<char> untouched(data.size(), 0);
+    std::vector<Slice> slices{{data.data(), data.size()}};
+
+    // Host memory of the peer: refused, nothing written.
+    auto put = submitter->submit(replica(0, data.size()), slices,
+                                 TransferRequest::WRITE);
+    ASSERT_TRUE(put);
+    EXPECT_EQ(put->get(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(std::vector<char>(owner.region, owner.region + data.size()),
+              untouched);
+    EXPECT_EQ(requester.relay->stats().refused.no_peer_relay, 1u);
+
+    // Device memory of the peer goes straight to the engine as ever.
+    auto direct = submitter->submit(replica(kRegion / 2, data.size()), slices,
+                                    TransferRequest::WRITE);
+    ASSERT_TRUE(direct);
+    EXPECT_EQ(direct->strategy(), TransferStrategy::TRANSFER_ENGINE);
+    ASSERT_EQ(direct->get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region + kRegion / 2, data.data(), data.size()),
+              0);
+
+    // A batch with one part out of reach fails as a whole, before any of
+    // it moves: the client's own segment is not written either.
+    std::vector<Replica::Descriptor> replicas{ownReplica(0, data.size()),
+                                              replica(8192, data.size())};
+    std::vector<std::vector<Slice>> batch{{{data.data(), data.size()}},
+                                          {{data.data(), data.size()}}};
+    auto both =
+        submitter->submit_batch(replicas, batch, TransferRequest::WRITE);
+    ASSERT_TRUE(both);
+    EXPECT_EQ(both->get(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(
+        std::vector<char>(requester.region, requester.region + data.size()),
+        untouched);
+    EXPECT_EQ(requester.relay->stats().refused.no_peer_relay, 2u);
+
+    // A relay that gives up does not fall back either.
+    connect(requester, owner);
+    owner.relay->removeRegion(owner.region);
+    auto refused = submitter->submit(replica(4096, data.size()), slices,
+                                     TransferRequest::WRITE);
+    ASSERT_TRUE(refused);
+    EXPECT_EQ(refused->get(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(std::vector<char>(owner.region + 4096,
+                                owner.region + 4096 + data.size()),
+              untouched);
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.refused.relay_failed, 1u);
+    EXPECT_EQ(stats.fallback_ops, 0u);
+}
+
+TEST_F(DeviceRelaySubmitterTest, WithoutStrictTheEngineTakesHostMemory) {
+    startSubmitter();
+    requester.relay->setPeerResolver(
+        NoRelayAt(owner.name, remote(kRegion / 2), kRegion / 2));
+    auto data = pattern(5000, 63);
+    std::vector<Slice> slices{{data.data(), data.size()}};
+    auto put = submitter->submit(replica(0, data.size()), slices,
+                                 TransferRequest::WRITE);
+    ASSERT_TRUE(put);
+    EXPECT_EQ(put->strategy(), TransferStrategy::TRANSFER_ENGINE);
+    ASSERT_EQ(put->get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), data.size()), 0);
+    EXPECT_EQ(requester.relay->stats().refused.total(), 0u);
+}
+
 TEST(DeviceRelayConfigTest, ReadsTheEnvironment) {
     for (const char* name :
          {"MC_STORE_DEVICE_RELAY_SIZE_MB", "MC_STORE_DEVICE_RELAY_SLOT_MB",
@@ -980,6 +1175,41 @@ TEST(DeviceRelayConfigTest, ReadsTheEnvironment) {
           "MC_STORE_DEVICE_RELAY_DEVICES", "MC_STORE_DEVICE_RELAY_SAME_HOST",
           "MC_STORE_DEVICE_RELAY_MIN_BYTES"})
         unsetenv(name);
+}
+
+constexpr const char* kRelayVariables[] = {
+    "MC_STORE_DEVICE_RELAY_SIZE_MB",   "MC_STORE_DEVICE_RELAY_SLOT_MB",
+    "MC_STORE_DEVICE_RELAY_DEVICES",   "MC_STORE_DEVICE_RELAY_SAME_HOST",
+    "MC_STORE_DEVICE_RELAY_MIN_BYTES", "MC_STORE_DEVICE_RELAY_DEVICE_SOURCE",
+    "MC_STORE_DEVICE_RELAY_STRICT"};
+
+TEST(DeviceRelayConfigTest, StrictOutlivesARelayLeftOff) {
+    for (const char* name : kRelayVariables) unsetenv(name);
+    EXPECT_FALSE(DeviceRelayConfig::FromEnvironment().strict);
+    setenv("MC_STORE_DEVICE_RELAY_STRICT", "1", 1);
+    auto config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_TRUE(config.strict);
+    EXPECT_EQ(config.staging_bytes, 0u);
+    setenv("MC_STORE_DEVICE_RELAY_SIZE_MB", "64", 1);
+    config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_TRUE(config.strict);
+    EXPECT_EQ(config.staging_bytes, 64ull << 20);
+    // A setting that turns the relay off leaves it strict.
+    setenv("MC_STORE_DEVICE_RELAY_DEVICES", "x", 1);
+    config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_TRUE(config.strict);
+    EXPECT_EQ(config.staging_bytes, 0u);
+    setenv("MC_STORE_DEVICE_RELAY_DEVICES", "0", 1);
+    setenv("MC_STORE_DEVICE_RELAY_SLOT_MB", "32", 1);
+    config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_TRUE(config.strict);
+    EXPECT_EQ(config.staging_bytes, 64ull << 20);
+    // Two slots do not fit.
+    setenv("MC_STORE_DEVICE_RELAY_SLOT_MB", "33", 1);
+    config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_TRUE(config.strict);
+    EXPECT_EQ(config.staging_bytes, 0u);
+    for (const char* name : kRelayVariables) unsetenv(name);
 }
 
 }  // namespace
