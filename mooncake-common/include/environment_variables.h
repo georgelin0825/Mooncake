@@ -295,6 +295,12 @@ struct DeviceRelayEnvironmentVariables {
     MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_DEVICE_SOURCE);
 };
 
+struct PlacementEnvironmentVariables {
+    // Master: a put naming preferred segments goes to those segments only,
+    // tried in the order named.
+    MC_DEFINE_ENV_VAR(bool, MC_MASTER_STRICT_PREFERRED_SEGMENTS);
+};
+
 struct FilereadWorkerPoolEnvironmentVariables {
     // Preserve the raw value in invalid-value warnings.
     MC_DEFINE_ENV_VAR(std::string, MC_FILEREAD_WORKERS);
