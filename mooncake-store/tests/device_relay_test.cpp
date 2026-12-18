@@ -410,6 +410,36 @@ TEST_F(DeviceRelayTest, Eligibility) {
         requester.relay->eligible(owner.name, remote(12288), 2048, slices));
 }
 
+// Outside strict mode, what needs no peer is decided without looking the
+// peer up, which can open its segment over the network.
+TEST_F(DeviceRelayTest, CheapDeclinesComeBeforeThePeerLookup) {
+    DeviceRelayOptions options;
+    options.min_bytes = 4096;
+    start(options);
+    std::atomic<int> lookups{0};
+    auto counting =
+        [&](const std::string&) -> std::optional<DeviceRelay::Peer> {
+        ++lookups;
+        return DeviceRelay::Peer{owner.relay->endpoint(), {}, {}};
+    };
+    requester.relay->setPeerResolver(counting);
+    std::vector<char> data(4096);
+    const std::vector<Slice> slices{{data.data(), data.size()}};
+    // Below min_bytes: the engine, without a lookup.
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 100, slices),
+              DeviceRelay::Route::kEngine);
+    EXPECT_EQ(lookups, 0);
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices),
+              DeviceRelay::Route::kRelay);
+    EXPECT_EQ(lookups, 1);
+    // A stopped relay: the engine, without a lookup either.
+    requester.relay->setPeerResolver(counting);  // forgets the peer
+    requester.relay->stop();
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices),
+              DeviceRelay::Route::kEngine);
+    EXPECT_EQ(lookups, 1);
+}
+
 TEST_F(DeviceRelayTest, SameHostPeersNeedTheOption) {
     DeviceRelayOptions options;
     options.slot_bytes = kSlot;
@@ -1424,6 +1454,40 @@ TEST_F(DeviceRelaySubmitterTest, MixedBatchTakesEachReplicaItsOwnWay) {
     ASSERT_EQ(direct->get(), ErrorCode::OK);
     EXPECT_EQ(hbm3, hbm);
     EXPECT_EQ(requester.relay->stats().relayed_ops, 2u);
+}
+
+// A cut batch routes each replica once: its parts are not routed again.
+TEST_F(DeviceRelaySubmitterTest, CutBatchRoutesEachReplicaOnce) {
+    DeviceRelayOptions options;
+    // Every route, and every round, looks the peer up.
+    options.peer_retry = std::chrono::milliseconds(0);
+    startSubmitter(options);
+    std::atomic<int> lookups{0};
+    requester.relay->setPeerResolver(
+        [&](const std::string& peer) -> std::optional<DeviceRelay::Peer> {
+            if (peer != owner.name) return std::nullopt;
+            ++lookups;
+            return DeviceRelay::Peer{owner.relay->endpoint(),
+                                     {{remote(kRegion / 2), kRegion / 2}},
+                                     {}};
+        });
+    auto own = pattern(5000, 56), dram = pattern(3000, 57),
+         hbm = pattern(2000, 58);
+    std::vector<Replica::Descriptor> replicas{ownReplica(100, own.size()),
+                                              replica(0, dram.size()),
+                                              replica(kRegion / 2, hbm.size())};
+    std::vector<std::vector<Slice>> slices{{{own.data(), own.size()}},
+                                           {{dram.data(), dram.size()}},
+                                           {{hbm.data(), hbm.size()}}};
+    auto put =
+        submitter->submit_batch(replicas, slices, TransferRequest::WRITE);
+    ASSERT_TRUE(put);
+    ASSERT_EQ(put->get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, dram.data(), dram.size()), 0);
+    EXPECT_EQ(std::memcmp(owner.region + kRegion / 2, hbm.data(), hbm.size()),
+              0);
+    // Routing the host replica and the device one, and the relay's round.
+    EXPECT_EQ(lookups, 3);
 }
 
 // A batch whose replicas all take one path stays one batch.

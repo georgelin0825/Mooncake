@@ -536,6 +536,15 @@ class DeviceRelay::Impl {
         if (endpoint.empty()) return decline(Refusal::kOther);
         // This process's own segment.
         if (endpoint == segment_name_) return Route::kEngine;
+        // Outside strict mode, what does not need the peer is decided before
+        // looking it up, which can open its segment over the network: every
+        // answer below is the engine then. Strict mode needs the peer to
+        // tell its device memory (the engine) from its host memory (refused).
+        if (!options_.strict) {
+            if (length < options_.min_bytes) return Route::kEngine;
+            if (!registered_ || outbound_.empty())
+                return decline(Refusal::kRelayStopped);
+        }
         const CachedPeer known = lookup(endpoint);
         if (!known.peer) return decline(Refusal::kNoPeerRelay);
         const Peer& peer = *known.peer;
@@ -556,8 +565,6 @@ class DeviceRelay::Impl {
         if (known.suspended) return decline(Refusal::kPeerSuspended);
         if (peer.rpc_endpoint.empty() || peer.rpc_endpoint == endpoint_)
             return decline(Refusal::kNoPeerRelay);
-        if (!options_.strict && length < options_.min_bytes)
-            return Route::kEngine;
         // Host memory, or device memory of this process when the relay may
         // carry it (MC_STORE_DEVICE_RELAY_DEVICE_SOURCE, on by default): the
         // slot copy is then device to device and the middle hop is unchanged.

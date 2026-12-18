@@ -861,10 +861,19 @@ class TransferSubmitter {
         uint64_t offset;
     };
     // Nullopt when the relay does not take the transfer, which then goes to
-    // the transfer engine as usual.
+    // the transfer engine as usual. `routes`, one per part, are routes the
+    // caller computed already: they are not computed again.
     std::optional<TransferFuture> submitDeviceRelay(
         const std::vector<DeviceRelayPart>& parts,
-        TransferRequest::OpCode op_code, TransferIntent intent);
+        TransferRequest::OpCode op_code, TransferIntent intent,
+        const std::vector<store::DeviceRelayRoute>* routes = nullptr);
+    // submit_batch(), with the relay's route of every replica when a caller
+    // that cut a batch computed them already.
+    std::optional<TransferFuture> submitBatch(
+        const std::vector<Replica::Descriptor>& replicas,
+        std::vector<std::vector<Slice>>& all_slices,
+        TransferRequest::OpCode op_code, TransferIntent intent,
+        const std::vector<store::DeviceRelayRoute>* routes);
     // Where `part` goes as a whole: the relay, the engine, or with the
     // strict relay nowhere (`reason` says why).
     store::DeviceRelayRoute relayRoute(const DeviceRelayPart& part,
