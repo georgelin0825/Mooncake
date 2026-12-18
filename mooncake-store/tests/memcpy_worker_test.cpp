@@ -56,14 +56,11 @@ TEST(MemcpyWorkerCountTest, ReadsTheEnvironment) {
     unsetenv("MC_STORE_MEMCPY_WORKERS");
 }
 
-TEST(MemcpyWorkerCountTest, TwoWorkersByDefaultWithAHipDevice) {
-    EXPECT_EQ(DefaultMemcpyWorkers(/*hip_device=*/true), 2);
-    EXPECT_EQ(DefaultMemcpyWorkers(/*hip_device=*/false), 1);
+TEST(MemcpyWorkerCountTest, OneWorkerUnlessSet) {
     unsetenv("MC_STORE_MEMCPY_WORKERS");
-    EXPECT_EQ(MemcpyWorkerCount(DefaultMemcpyWorkers(true)), 2);
-    // The environment still decides.
-    setenv("MC_STORE_MEMCPY_WORKERS", "1", 1);
-    EXPECT_EQ(MemcpyWorkerCount(DefaultMemcpyWorkers(true)), 1);
+    EXPECT_EQ(MemcpyWorkerCount(DefaultMemcpyWorkers()), 1);
+    setenv("MC_STORE_MEMCPY_WORKERS", "2", 1);
+    EXPECT_EQ(MemcpyWorkerCount(DefaultMemcpyWorkers()), 2);
     unsetenv("MC_STORE_MEMCPY_WORKERS");
 }
 
@@ -207,6 +204,26 @@ TEST_F(MemcpyCopyWaitTest, TaskIsDoneOnlyAfterItsCopies) {
     ASSERT_EQ(put(), ErrorCode::OK);
     EXPECT_EQ(g_device.pending(), 0u);
     EXPECT_EQ(std::memcmp(segment_, g_device.arena, 3 * kPiece), 0);
+}
+
+// With the default single worker, local copy tasks run in the order they
+// were submitted: of several puts to the same bytes, the last one wins.
+TEST_F(MemcpyCopyWaitTest, TasksRunInSubmissionOrder) {
+    constexpr int kTasks = 64;
+    std::vector<std::vector<char>> data;
+    data.reserve(kTasks);
+    std::vector<TransferFuture> futures;
+    for (int i = 0; i < kTasks; ++i) {
+        data.emplace_back(kPiece, static_cast<char>(i + 1));
+        std::vector<Slice> slices{{data.back().data(), kPiece}};
+        auto future = submitter_->submit(ownReplica(kPiece), slices,
+                                         TransferRequest::WRITE);
+        ASSERT_TRUE(future);
+        futures.push_back(std::move(*future));
+    }
+    for (auto& future : futures) ASSERT_EQ(future.get(), ErrorCode::OK);
+    EXPECT_EQ(segment_[0], static_cast<char>(kTasks));
+    EXPECT_EQ(segment_[kPiece - 1], static_cast<char>(kTasks));
 }
 
 TEST_F(MemcpyCopyWaitTest, FailedCopyWaitsForTheOnesBefore) {

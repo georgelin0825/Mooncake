@@ -740,25 +740,19 @@ void NofWorkerPool::workerThread(int work_idx) {
 // ============================================================================
 // MemcpyWorkerPool Implementation
 // ============================================================================
-// A CPU memcpy is bound by memory bandwidth, so one worker thread is the
-// default. A device copy (hipMemcpy) runs on the GPU's DMA engines, where a
-// second thread lets a put and a get of one client overlap: two workers are
-// the default with a HIP device. MC_STORE_MEMCPY_WORKERS sets the count.
+// One worker by default: tasks then run in the order they were submitted,
+// and a CPU memcpy is bound by memory bandwidth anyway. A device copy runs
+// on the GPU's DMA engines, where a second worker lets a put and a get of
+// one client overlap; a caller that wants that, and does not rely on the
+// order, sets MC_STORE_MEMCPY_WORKERS.
+constexpr int kDefaultMemcpyWorkers = 1;
 constexpr int kMaxMemcpyWorkers = 16;
 
-int DefaultMemcpyWorkers(bool hip_device) { return hip_device ? 2 : 1; }
+int DefaultMemcpyWorkers() { return kDefaultMemcpyWorkers; }
 
 bool LocalMemcpyByDefault(bool tcp_only, bool hip_transport) {
     return tcp_only || hip_transport;
 }
-
-namespace {
-bool HipDevicePresent() {
-    const auto* hip = device::GetAcceleratorRegistry().GetDevice(
-        device::AcceleratorVendor::kHip);
-    return hip && hip->Available(true);
-}
-}  // namespace
 
 int MemcpyWorkerCount(int default_workers) {
     const std::string raw = Environ::ReadOr(
@@ -776,8 +770,7 @@ int MemcpyWorkerCount(int default_workers) {
 }
 
 MemcpyWorkerPool::MemcpyWorkerPool() : shutdown_(false) {
-    const int num_workers =
-        MemcpyWorkerCount(DefaultMemcpyWorkers(HipDevicePresent()));
+    const int num_workers = MemcpyWorkerCount(DefaultMemcpyWorkers());
     VLOG(1) << "Creating MemcpyWorkerPool with " << num_workers << " workers";
 
     // Start worker threads

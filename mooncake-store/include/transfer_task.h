@@ -428,11 +428,9 @@ struct MemcpyTask {
 // `default_workers` when it is unset or cannot be read.
 int MemcpyWorkerCount(int default_workers);
 
-// The worker count when MC_STORE_MEMCPY_WORKERS is unset: 2 with a HIP
-// device, whose copies run on its DMA engines, so that a second thread lets
-// copies of one client overlap; 1 otherwise, where a CPU memcpy is bound by
-// memory bandwidth.
-int DefaultMemcpyWorkers(bool hip_device);
+// The worker count when MC_STORE_MEMCPY_WORKERS is unset: 1, so that local
+// copy tasks run in the order they were submitted.
+int DefaultMemcpyWorkers();
 
 // Whether the in-process copy (LOCAL_MEMCPY) serves a replica in this
 // process's own segment when MC_STORE_MEMCPY is unset: on when the engine
