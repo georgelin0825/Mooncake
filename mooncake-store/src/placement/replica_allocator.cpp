@@ -14,19 +14,29 @@ namespace mooncake {
 
 namespace {
 
-// -1 follows the environment, 0 and 1 override it.
+// -1 follows the environment, 0 and 1 are what the master was configured
+// with (or a test set).
 std::atomic<int> g_strict_preferred_override{-1};
 
 }  // namespace
+
+bool StrictPreferredSegmentsFromEnvironment() {
+    return Environ::ReadOr(
+        PlacementEnvironmentVariables::MC_MASTER_STRICT_PREFERRED_SEGMENTS,
+        false);
+}
 
 bool StrictPreferredSegments() {
     const int forced =
         g_strict_preferred_override.load(std::memory_order_relaxed);
     if (forced >= 0) return forced == 1;
-    static const bool strict = Environ::ReadOr(
-        PlacementEnvironmentVariables::MC_MASTER_STRICT_PREFERRED_SEGMENTS,
-        false);
+    static const bool strict = StrictPreferredSegmentsFromEnvironment();
     return strict;
+}
+
+void SetStrictPreferredSegments(bool strict) {
+    g_strict_preferred_override.store(strict ? 1 : 0,
+                                      std::memory_order_relaxed);
 }
 
 void SetStrictPreferredSegmentsForTesting(std::optional<bool> strict) {

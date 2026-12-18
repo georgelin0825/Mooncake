@@ -40,6 +40,7 @@
 #include "glog_compat.h"
 
 #include "master_config.h"
+#include "placement/replica_allocator.h"
 #include "version.h"
 
 using namespace coro_rpc;
@@ -182,6 +183,13 @@ DEFINE_uint64(weight_migration_max_bytes_per_round,
 DEFINE_bool(allow_evict_soft_pinned_objects,
             mooncake::DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS,
             "Whether to allow eviction of soft pinned objects during eviction");
+DEFINE_bool(strict_preferred_segments, false,
+            "Place a request that names preferred segments in those segments "
+            "only, tried in the order named: a full, unmounted or not "
+            "serving segment passes the replica on to the next, and with "
+            "none left the request fails. When neither this flag nor the "
+            "config file turns it on, MC_MASTER_STRICT_PREFERRED_SEGMENTS=1 "
+            "still does");
 DEFINE_string(kv_cache_kind_evict, "",
               "Per-kind KV cache eviction control, for example "
               "\"MAMBA=PROTECT,INDEXER=DEFER,SWA=DEFER\". "
@@ -655,6 +663,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetBool("allow_evict_soft_pinned_objects",
                            &master_config.allow_evict_soft_pinned_objects,
                            FLAGS_allow_evict_soft_pinned_objects);
+    default_config.GetBool("strict_preferred_segments",
+                           &master_config.strict_preferred_segments,
+                           FLAGS_strict_preferred_segments);
     default_config.GetString("kv_cache_kind_evict",
                              &master_config.kv_cache_kind_evict,
                              FLAGS_kv_cache_kind_evict);
@@ -1038,6 +1049,12 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.allow_evict_soft_pinned_objects =
             FLAGS_allow_evict_soft_pinned_objects;
+    }
+    if ((google::GetCommandLineFlagInfo("strict_preferred_segments", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.strict_preferred_segments =
+            FLAGS_strict_preferred_segments;
     }
     if (!conf_set ||
         (google::GetCommandLineFlagInfo("kv_cache_kind_evict", &info) &&
@@ -1683,6 +1700,21 @@ int main(int argc, char* argv[]) {
         loaded_default_config = &default_config;
     }
     LoadConfigFromCmdline(master_config, !conf_path.empty());
+    {
+        // MC_MASTER_STRICT_PREFERRED_SEGMENTS, which deployments set before
+        // the flag existed, still turns strict placement on when neither the
+        // flag nor the config file does.
+        google::CommandLineFlagInfo info;
+        const bool flag_given = google::GetCommandLineFlagInfo(
+                                    "strict_preferred_segments", &info) &&
+                                !info.is_default;
+        if (!flag_given && !master_config.strict_preferred_segments) {
+            master_config.strict_preferred_segments =
+                mooncake::StrictPreferredSegmentsFromEnvironment();
+        }
+        mooncake::SetStrictPreferredSegments(
+            master_config.strict_preferred_segments);
+    }
     try {
         master_config.metrics = mooncake::ResolveMetricsBootstrapConfig(
             loaded_default_config, GetMetricsBootstrapCommandLineOverrides());
@@ -1842,6 +1874,8 @@ int main(int argc, char* argv[]) {
         << master_config.weight_migration_max_bytes_per_round
         << ", allow_evict_soft_pinned_objects="
         << master_config.allow_evict_soft_pinned_objects
+        << ", strict_preferred_segments="
+        << master_config.strict_preferred_segments
         << ", kv_cache_kind_evict=" << master_config.kv_cache_kind_evict
         << ", eviction_ratio=" << master_config.eviction_ratio
         << ", eviction_high_watermark_ratio="

@@ -120,6 +120,9 @@ struct MasterConfig {
     uint64_t weight_migration_max_bytes_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects;
+    // Place a request naming preferred segments in those only, in order
+    // (--strict_preferred_segments).
+    bool strict_preferred_segments = false;
     double eviction_ratio;
     double eviction_high_watermark_ratio;
     double tenant_eviction_high_watermark_ratio;

@@ -709,6 +709,18 @@ class ScopedStrictPreferredSegments {
     }
 };
 
+// What the master sets from --strict_preferred_segments overrides the
+// variable, either way.
+TEST(ReplicaAllocatorTest, MasterSettingOverridesTheVariable) {
+    const bool from_environment = StrictPreferredSegmentsFromEnvironment();
+    SetStrictPreferredSegments(true);
+    EXPECT_TRUE(StrictPreferredSegments());
+    SetStrictPreferredSegments(false);
+    EXPECT_FALSE(StrictPreferredSegments());
+    SetStrictPreferredSegmentsForTesting(std::nullopt);
+    EXPECT_EQ(StrictPreferredSegments(), from_environment);
+}
+
 TEST(ReplicaAllocatorTest, StrictPreferenceFillsTheNamedSegmentsInOrder) {
     ScopedStrictPreferredSegments strict(true);
     PlacementState state;

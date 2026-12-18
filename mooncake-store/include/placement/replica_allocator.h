@@ -71,14 +71,20 @@ struct ResolvedPlacement final {
 tl::expected<ResolvedPlacement, ErrorCode> ResolvePlacementRequest(
     const ReplicateConfig& config);
 
-// MC_MASTER_STRICT_PREFERRED_SEGMENTS=1 on the master: a request naming
-// preferred segments is placed in those segments only, tried in the order
-// named. A full segment passes the replica on to the next one; no segment
-// outside the list is used, and with all of them full the request fails
-// with NO_AVAILABLE_HANDLE. Tiered placement relies on it: a worker's own
-// segment first, then another host's DRAM or device memory, and never some
-// other worker's segment.
+// Strict placement (mooncake_master --strict_preferred_segments): a request
+// naming preferred segments is placed in those segments only, tried in the
+// order named. A full segment passes the replica on to the next one; no
+// segment outside the list is used, and with all of them full the request
+// fails with NO_AVAILABLE_HANDLE. Tiered placement relies on it: a worker's
+// own segment first, then another host's DRAM or device memory, and never
+// some other worker's segment. Until the master sets it, the environment
+// (MC_MASTER_STRICT_PREFERRED_SEGMENTS) decides.
 bool StrictPreferredSegments();
+// MC_MASTER_STRICT_PREFERRED_SEGMENTS, which deployments set before the
+// master flag existed.
+bool StrictPreferredSegmentsFromEnvironment();
+// What the master was configured with; overrides the environment.
+void SetStrictPreferredSegments(bool strict);
 // Overrides the environment; nullopt goes back to it. For tests.
 void SetStrictPreferredSegmentsForTesting(std::optional<bool> strict);
 
