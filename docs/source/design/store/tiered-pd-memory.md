@@ -22,8 +22,8 @@ room. Where it lands decides how it moves:
 | Replica in | Path | Hops | Bound |
 |---|---|---|---|
 | The worker's own segment (P DRAM) | `LOCAL_MEMCPY`: the worker copies between its HBM and its segment on a non-blocking HIP stream | 1 GPU DMA | the GPU's DMA to host memory |
-| A host segment of a D owner (D DRAM), P buffer registered device memory | Device relay, direct round: P HBM → UALink → D staging slot → D DRAM (D2H by the D owner) | 2 | D's DRAM↔HBM DMA |
-| A host segment of a D owner (D DRAM), other P buffers | Device relay through a slot: P buffer → P staging slot (a copy on P's GPU) → UALink → D staging slot → D DRAM | 3 | D's DRAM↔HBM DMA |
+| A host segment of a D owner (D DRAM), P buffer registered device memory, direct rounds on (opt-in) | Device relay, direct round: P HBM → UALink → D staging slot → D DRAM (D2H by the D owner) | 2 | D's DRAM↔HBM DMA |
+| A host segment of a D owner (D DRAM), any other P buffer, or direct rounds off (the default) | Device relay through a slot: P buffer → P staging slot (a copy on P's GPU) → UALink → D staging slot → D DRAM | 3 | D's DRAM↔HBM DMA |
 | A device segment of a D owner (D HBM) | Transfer Engine, `hip` transport: P HBM ↔ D HBM through the segment's fabric handle | 1 UALink hop | the UALink |
 
 On the target system the expected figures are about 56–60 GB/s per GPU for
@@ -38,9 +38,11 @@ A batch whose replicas sit in several tiers is cut into one batch per path
 
 ### Strict ordered placement (master)
 
-`MC_MASTER_STRICT_PREFERRED_SEGMENTS=1` on `mooncake_master`. A request that
-names preferred segments is placed in those segments only, tried in the
-order named:
+`mooncake_master --strict_preferred_segments` (or the key of that name in the
+master's config file; `MC_MASTER_STRICT_PREFERRED_SEGMENTS=1`, which earlier
+deployments set, still turns it on when neither does). A request that names
+preferred segments is placed in those segments only, tried in the order
+named:
 
 - a full segment passes the replica on to the next one;
 - a named segment that is not mounted (its owner is not up yet, restarted, or
@@ -94,30 +96,40 @@ get:  D DRAM -> D slot (H2D, by the D owner) -> UALink -> P HBM
 put:  P HBM -> UALink -> D slot -> D DRAM (D2H, by the D owner)
 ```
 
-This saves a device-to-device copy and a slot on P per round. The owner
-checks that every range lies in a device buffer of the requester it reaches
-over the device link (`DeviceRelay::Peer::direct_ranges`, read from the
-segment descriptors like the device ranges, looked up afresh once on a
-miss). When it cannot open them it answers `direct_failed` without moving
-anything, which is not a rejection: P runs the round through its slot, and
-sends its rounds for that owner through a slot until what it knows of the
-owner expires (30 s). `MC_STORE_DEVICE_RELAY_DIRECT=0` turns direct rounds
-off.
+This saves a device-to-device copy and a slot on P per round. Direct rounds
+are opt-in (`MC_STORE_DEVICE_RELAY_DIRECT=1`). The owner checks that every
+range lies in a device buffer of the requester it reaches over the device
+link (`DeviceRelay::Peer::direct_ranges`, read from the segment descriptors
+like the device ranges, looked up afresh once on a miss). When it cannot
+open them it answers `direct_failed` without moving anything, which is not
+a rejection: P runs the round through its slot, and sends its rounds for
+that owner through a slot until what it knows of the owner expires (30 s).
+
+Every reply names the owner's segments as the master knows them (its local
+hostname). P sends a direct request only to an owner whose name it has, so
+its first round to a new owner goes through a slot.
 
 A direct round is fenced like any other when its reply is lost. If the owner
-cannot be fenced either, the operation fails; there is no slot of P's to
-retire, and, as with a Transfer Engine transfer that timed out, the owner
-may still reach the buffer.
+cannot be fenced, the operation does not end: P's buffer may still be read
+or written by the owner, and there is no slot of P's to retire instead (a
+get that failed here and whose buffer was reused could be overwritten by a
+late write). So P fences again, with backoff (100 ms doubling to 5 s),
+until the owner confirms the request is over (the operation then goes on as
+after any refusal: fallback, or the strict-mode failure), or the master no
+longer counts the owner (no segment of its name mounted, as once its
+client's TTL expired), or P's relay stops. Only then does the operation
+fail.
 
 ### Rounds in flight
 
-An operation is cut into rounds of one slot each, up front. Up to
-`MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT` (default 4) rounds of one operation
-run at once on the relay's workers, each in a slot of its own (direct rounds
-need none on P), so a single large `put` or `get` keeps several slots,
-devices and the link busy instead of waiting for each round's copies and RPC
-in turn. Workers take a round of the oldest operation that may start one,
-else the next operation.
+An operation is cut into rounds of one slot each, up front. With
+`MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT` above 1 (opt-in; the default is 1),
+that many rounds of one operation run at once on the relay's workers, each
+in a slot of its own (direct rounds need none on P). Workers take a round of
+the oldest operation that may start one, else the next operation. On the
+target system several rounds at once gave no steady-state gain (5.6 MiB
+objects: 150/127 GB/s put/get with 4 against 147/125 with 1; a 64 MiB put
+208 GB/s with 4 against 229 with 1), hence the default.
 
 - The operation ends only once none of its rounds is running: it completes,
   falls back to the Transfer Engine, or fails in strict mode then, never
@@ -190,16 +202,33 @@ rest through the Transfer Engine; the batch completes once all parts have,
 with the first error any part reports. A batch on a single path is
 submitted as before.
 
+A cut batch is not atomic. When a part fails, or cannot be submitted, the
+parts already running are waited for before the batch reports the failure,
+so none of them still reads or writes the caller's memory; what they moved
+stays moved (a get's buffers filled in part, a put's replicas written in
+part). The caller sees the failure: a failed put is revoked as any other,
+and the buffers of a failed get hold no defined content. A cut batch reports
+its parts' strategy when they agree, else `TRANSFER_ENGINE`. Its replicas
+are routed once, when the batch is cut.
+
 ### Local copies under HIP
 
 A replica in the worker's own segment is copied in-process (`LOCAL_MEMCPY`)
 when `MC_STORE_MEMCPY` allows it. Unset, that used to be the case only for a
 TCP-only engine; now it is also the case when the engine has the `hip`
-transport, where the in-process copy is a `hipMemcpy` on the GPU's copy
-engines, the shortest path there is. The local copy pool starts two workers
-when a HIP device is present (one before), so that a `put` and a `get` of
-one worker overlap on the DMA engines. `MC_STORE_MEMCPY=0` and
-`MC_STORE_MEMCPY_WORKERS=1` restore the previous behaviour.
+transport, where the in-process copy is a copy on the GPU's copy engines,
+the shortest path there is. `MC_STORE_MEMCPY=0` restores the previous
+behaviour. The local copy pool keeps one worker by default, so that copy
+tasks run in the order they were submitted; `MC_STORE_MEMCPY_WORKERS=2` lets
+a `put` and a `get` of one worker overlap on the DMA engines, for callers
+that do not rely on that order.
+
+The copies run on a non-blocking stream of the copying thread, which does
+not wait for unrelated work on the null stream. Before a copy, that stream
+waits for what the device's null stream has queued so far (an event
+recorded there), so a buffer a kernel filled on the default stream is
+copied only once the kernel is done, as with `hipMemcpy`. The streams and
+events of a thread are destroyed when it exits.
 
 ### Copies finish before their memory moves on
 
@@ -212,7 +241,7 @@ copy has finished.
 
 | Path | How the copy is waited for |
 |---|---|
-| `AcceleratorDevice::Copy` (HIP) | on its per-thread non-blocking stream, `hipStreamSynchronize` of that stream, also after a failed enqueue; the `hipMemcpy` paths (`MC_HIP_COPY_SYNC=1`, no stream) synchronize the null stream (9db615f1) |
+| `AcceleratorDevice::Copy` (HIP) | on its per-thread non-blocking stream, after an event wait on the null stream's work so far, then `hipStreamSynchronize` of that stream, also after a failed enqueue; the `hipMemcpy` paths (`MC_HIP_COPY_SYNC=1`, no stream or event) synchronize the null stream (9db615f1) |
 | Relay staging (both sides, host or device memory) | `copyIn`/`copyOut` use `Copy`: the peer is asked only after the slot holds the bytes, a slot is released only after they left it |
 | `LOCAL_MEMCPY` (`CopyAsync`) | the task waits for every device it enqueued on (`SynchronizeCopies`) before it completes, also after a failed copy or an exception; a stream counts as pending from before its enqueue |
 | Tiered batch split | completes after every part has completed; a part that cannot be submitted waits for the parts already running |
@@ -245,12 +274,16 @@ For other users of this branch:
 
 - HIP builds with the `hip` transport installed and `MC_STORE_MEMCPY` unset:
   own-segment transfers take the in-process copy instead of the Transfer
-  Engine, and the local copy pool has two workers instead of one.
-- Device relay users: up to four rounds of one operation run at once
-  (`MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT=1` restores serial rounds), and
-  registered device buffers the owner can open go direct
-  (`MC_STORE_DEVICE_RELAY_DIRECT=0` restores the slot). The relay's request
-  and response messages gained fields: run one version on all clients.
+  Engine. The local copy pool keeps one worker.
+- HIP copies run on per-thread non-blocking streams, ordered after the
+  work already queued on the device's null stream; `MC_HIP_COPY_SYNC=1`
+  keeps the blocking `hipMemcpy`.
+- Device relay users: a device buffer stages on its own GPU. Rounds in
+  flight and direct rounds are opt-in (both off by default). The relay's
+  request and response messages gained fields: run one version on all
+  clients.
+- A batch cut over several paths reports `TRANSFER_ENGINE` as its strategy
+  when its parts differ.
 - The shutdown line says `(<n> from device memory)` where it said
   `(<n> from device buffers)`.
 
@@ -259,7 +292,7 @@ For other users of this branch:
 Master:
 
 ```bash
-MC_MASTER_STRICT_PREFERRED_SEGMENTS=1 mooncake_master --port=50051 ...
+mooncake_master --strict_preferred_segments --port=50051 ...
 ```
 
 D tray, DRAM owner (one process; more if one per NUMA node is wanted):
@@ -295,12 +328,14 @@ P tray, each prefill worker:
 
 ```bash
 # MC_STORE_MEMCPY unset: under hip the own segment is copied in-process
+MC_STORE_MEMCPY_WORKERS=2              # optional: a put and a get overlap
 MC_STORE_DEVICE_RELAY_SIZE_MB=256
 MC_STORE_DEVICE_RELAY_SLOT_MB=16
 MC_STORE_DEVICE_RELAY_DEVICES=<this worker's GPU>
 MC_STORE_DEVICE_RELAY_STRICT=1
-# DEVICE_SOURCE and DIRECT are on by default: a registered KV cache goes
-# straight to D's slots; ROUNDS_IN_FLIGHT=4 by default
+# DEVICE_SOURCE is on by default: a KV cache in HBM is relayed as is.
+# MC_STORE_DEVICE_RELAY_DIRECT=1 (opt-in) sends a registered KV cache
+# straight to D's slots; ROUNDS_IN_FLIGHT stays 1
 ```
 
 ```python
@@ -348,6 +383,9 @@ only the list each worker passes.
 - An owner that cannot open a direct request's buffers costs that round a
   second request through the slot; P then uses its slot for that owner for
   30 s.
+- A direct request whose reply is lost keeps its operation waiting until
+  the owner is fenced, or the master no longer counts the owner, or P's
+  relay stops (see [Direct rounds](#direct-rounds)).
 
 ## Tests
 
@@ -358,18 +396,31 @@ CPU (a container from a ROCm image, without GPU devices):
   device, busy device falls back to the turn), a slot moves on only after
   its copy, rounds of one operation at once (they meet at the owner, bytes
   and guards right, a limit of one keeps them serial, transfers writing the
-  same bytes keep their order), direct rounds (no copy and no slot at the
-  requester; an owner that cannot open the buffer, an unregistered buffer
-  and `direct` off take the slot), host staging with peers from the
+  same bytes keep their order), direct rounds (opt-in; the first round to
+  an owner through a slot, then no copy and no slot at the requester; an
+  owner that cannot open the buffer, an unregistered buffer and `direct`
+  off take the slot; a lost reply waits until the owner is fenced, or fails
+  once the master no longer counts the owner), declines that need no peer
+  lookup, a cut batch routed once, reporting `TRANSFER_ENGINE`, and waiting
+  for its parts when a later one cannot be submitted, host staging with
+  peers from the
   options, simulated devices, strict routes and refusals (relay gave up, no
   peer relay, suspended peer, stopped relay, device source; device memory of
   peers still direct; non-strict unchanged), configuration parsing, tiered
   batches (own + relay + device segment in one batch; a device-segment
   replica alone goes to the Transfer Engine; a refused part fails the batch
   before anything moves).
-- `memcpy_worker_test`: the worker count and its HIP default, the in-process
-  copy default, and that the local copy path waits for its device copies
-  before completing, after success, a failed copy and an exception.
+- `memcpy_worker_test`: the worker count (one unless set) and submission
+  order, the in-process copy default, and that the local copy path waits
+  for its device copies before completing, after success, a failed copy and
+  an exception.
+- `copy_streams_test`: the per-thread copy streams with a recording runtime:
+  one stream and event per device, every copy ordered after the null
+  stream, queued copies of a task ordered once, a stream that cannot be
+  ordered not used, streams and events destroyed when their thread exits
+  and left alone once the runtime is gone.
+- `replica_allocator_test` also checks that the master's setting overrides
+  `MC_MASTER_STRICT_PREFERRED_SEGMENTS`.
 - `device_segment_test`: configuration, and a device that does not exist.
 - `replica_allocator_test`: strict order, spill, segments not mounted (owner
   not up yet, coming up, going away), excluded and unknown names, the
