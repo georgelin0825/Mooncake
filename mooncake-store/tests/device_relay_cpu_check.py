@@ -391,7 +391,8 @@ def driver(args):
         )
 
         modes = {
-            "host": {},
+            # Rounds of one operation at once are opt-in.
+            "host": {"MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT": "4"},
             # MC_STORE_DEVICE_RELAY_DEVICE_SOURCE and _DIRECT are on by
             # default.
             "device": {"MC_STORE_DEVICE_RELAY_SIM_DEVICE": "1"},

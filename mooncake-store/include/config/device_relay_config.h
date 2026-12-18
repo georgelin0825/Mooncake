@@ -26,7 +26,7 @@ struct DeviceRelayConfig {
     // Also relay transfers whose local buffer is device memory.
     bool device_source = true;
     // Rounds of one operation that run at once, each in a slot of its own.
-    size_t rounds_in_flight = 4;
+    size_t rounds_in_flight = 1;
     // Registered device buffers the owner can open skip this client's slot.
     bool direct = true;
     // Host memory of another host goes through the relay or fails. Holds

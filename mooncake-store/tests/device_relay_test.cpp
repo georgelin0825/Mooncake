@@ -748,8 +748,11 @@ TEST_F(DeviceRelayTest, SlotMovesOnOnlyAfterItsCopy) {
 // The rounds of one large operation run at once, each in a slot of its own,
 // and every byte still lands where it belongs.
 TEST_F(DeviceRelayTest, RoundsOfOneOperationOverlap) {
-    // One device: two slots for each role at both ends.
-    start();
+    // One device: two slots for each role at both ends. Up to four rounds at
+    // once (the default is one).
+    DeviceRelayOptions options;
+    options.max_rounds_in_flight = 4;
+    start(options);
     const size_t size = 8 * kSlot - 77;
     auto data = pattern(size, 81);
     // The owner holds its copies to host memory: rounds running at once
@@ -810,7 +813,10 @@ TEST_F(DeviceRelayTest, OneRoundInFlightRunsTheRoundsInTurn) {
 // Two transfers of one operation that write the same bytes keep their
 // order, as they would on the transfer engine: the last one wins.
 TEST_F(DeviceRelayTest, TransfersWritingTheSameBytesRunInOrder) {
-    start();
+    // Even where rounds may run at once.
+    DeviceRelayOptions options;
+    options.max_rounds_in_flight = 4;
+    start(options);
     auto first = pattern(kSlot, 83), second = pattern(kSlot, 84);
     ASSERT_EQ(run({{owner.name, first.data(), remote(0), kSlot},
                    {owner.name, second.data(), remote(0), kSlot}},
@@ -1581,9 +1587,9 @@ TEST(DeviceRelayConfigTest, ReadsDeviceSourcePortAndTheTestMode) {
 TEST(DeviceRelayConfigTest, ReadsRoundsInFlight) {
     for (const char* name : kRelayVariables) unsetenv(name);
     setenv("MC_STORE_DEVICE_RELAY_SIZE_MB", "64", 1);
-    EXPECT_EQ(DeviceRelayConfig::FromEnvironment().rounds_in_flight, 4u);
-    setenv("MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT", "1", 1);
     EXPECT_EQ(DeviceRelayConfig::FromEnvironment().rounds_in_flight, 1u);
+    setenv("MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT", "4", 1);
+    EXPECT_EQ(DeviceRelayConfig::FromEnvironment().rounds_in_flight, 4u);
     setenv("MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT", "64", 1);
     auto config = DeviceRelayConfig::FromEnvironment();
     EXPECT_EQ(config.rounds_in_flight, 64u);

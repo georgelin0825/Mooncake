@@ -129,8 +129,9 @@ struct DeviceRelayOptions {
     // Rounds of one operation that run at once, each in a slot of its own,
     // so that one large transfer keeps several slots and devices busy. An
     // operation whose transfers write the same bytes twice runs its rounds
-    // one after the other, in order. 1 always does.
-    size_t max_rounds_in_flight = 4;
+    // one after the other, in order. 1 (the default) always does: on the
+    // hardware measured, more rounds at once gave no steady-state gain.
+    size_t max_rounds_in_flight = 1;
     // A round whose local buffers are device memory registered with the
     // transfer engine under a share handle skips this client's slot: the
     // peer moves its slot straight from or into those buffers over the
