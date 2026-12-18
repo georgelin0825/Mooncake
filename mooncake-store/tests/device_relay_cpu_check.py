@@ -17,11 +17,12 @@ Processes:
 
 Modes:
   host         host buffers through the relay, rounds of one operation at once
-  device       a simulated device (MC_STORE_DEVICE_RELAY_DEVICE_SOURCE and
-               MC_STORE_DEVICE_RELAY_DIRECT are on by default): the worker's
-               registered buffers count as device memory the owner may open,
-               so every relayed round goes straight between them and the
-               owner's slot, with no slot at the worker
+  device       a simulated device (MC_STORE_DEVICE_RELAY_DEVICE_SOURCE is on
+               by default) with MC_STORE_DEVICE_RELAY_DIRECT=1 (opt-in): the
+               worker's registered buffers count as device memory the owner
+               may open, so once the owner's first reply named it, every
+               relayed round goes straight between them and the owner's
+               slot, with no slot at the worker
   device-slot  the same with MC_STORE_DEVICE_RELAY_DIRECT=0: every round
                stages in a slot on the buffer's device
   device-off   the same buffers with MC_STORE_DEVICE_RELAY_DEVICE_SOURCE=0:
@@ -393,9 +394,12 @@ def driver(args):
         modes = {
             # Rounds of one operation at once are opt-in.
             "host": {"MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT": "4"},
-            # MC_STORE_DEVICE_RELAY_DEVICE_SOURCE and _DIRECT are on by
-            # default.
-            "device": {"MC_STORE_DEVICE_RELAY_SIM_DEVICE": "1"},
+            # MC_STORE_DEVICE_RELAY_DEVICE_SOURCE is on by default, _DIRECT
+            # is opt-in.
+            "device": {
+                "MC_STORE_DEVICE_RELAY_SIM_DEVICE": "1",
+                "MC_STORE_DEVICE_RELAY_DIRECT": "1",
+            },
             "device-slot": {
                 "MC_STORE_DEVICE_RELAY_SIM_DEVICE": "1",
                 "MC_STORE_DEVICE_RELAY_DIRECT": "0",
@@ -494,16 +498,18 @@ def driver(args):
                     stats["device_source_ops"] == stats["relayed_ops"],
                 )
             if mode == "device":
+                # The first round to the owner goes through a slot: its reply
+                # names the owner, which a direct request needs.
                 check(
                     results,
                     "device: rounds straight between the buffers and the owner's slot",
-                    stats["direct_rounds"] >= rounds_min and stats["slot_rounds"] == 0,
+                    stats["direct_rounds"] >= rounds_min - 1 and stats["slot_rounds"] == 1,
                     stats,
                 )
                 check(
                     results,
-                    "device: nothing staged at this end",
-                    all(b == 0 for b in stats["devices"].values()),
+                    "device: only the first round staged at this end",
+                    sum(stats["devices"].values()) == OBJECT,
                     stats["devices"],
                 )
             elif mode == "device-slot":

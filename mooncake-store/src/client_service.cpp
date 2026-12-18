@@ -1299,11 +1299,20 @@ void Client::InitDeviceRelay() {
     options.device_source = config.device_source;
     options.max_rounds_in_flight = config.rounds_in_flight;
     options.direct = config.direct;
+    options.owner_name = local_hostname_;
     options.strict = config.strict;
     options.host_staging = config.host_staging_devices > 0;
     options.peers = config.peers;
     auto relay = std::make_shared<store::DeviceRelay>(
         transfer_engine_, std::move(stagings), options, GetSegmentEndpoint());
+    // A peer whose segments the master no longer has (unmounted, or its
+    // client's TTL expired) is gone; one the master cannot tell about is
+    // not.
+    relay->setOwnerLiveness([this](const std::string& owner) {
+        auto status = master_client_.QuerySegmentStatus(owner);
+        if (!status) return status.error() != ErrorCode::SEGMENT_NOT_FOUND;
+        return status.value() != SegmentStatus::UNDEFINED;
+    });
     const bool started =
         config.staging_bytes > 0 &&
         relay->start(

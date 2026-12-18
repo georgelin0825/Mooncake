@@ -77,6 +77,9 @@ struct Response {
     // A direct request the owner cannot open the buffers of; nothing was
     // moved, the requester sends it again through its slot.
     bool direct_failed = false;
+    // The owner's segment name on the master, for the requester to ask the
+    // master about the owner should it lose a direct request's reply.
+    std::string owner;
 };
 
 }  // namespace device_relay_detail
@@ -519,6 +522,11 @@ class DeviceRelay::Impl {
         peers_.clear();
     }
 
+    void setOwnerLiveness(OwnerLiveness liveness) {
+        std::lock_guard<std::mutex> lock(peers_mutex_);
+        liveness_ = std::move(liveness);
+    }
+
     Route route(const std::string& endpoint, uint64_t remote, uint64_t length,
                 const std::vector<Slice>& slices, Refusal* reason) {
         auto decline = [&](Refusal why) {
@@ -634,9 +642,11 @@ class DeviceRelay::Impl {
     Response transfer(Request request) {
         if (!enter(request.requester, request.sequence)) {
             ++rejected_requests_;
-            return {false, "request fenced before it started"};
+            return {false, "request fenced before it started", false,
+                    options_.owner_name};
         }
         Response response = serve(request);
+        response.owner = options_.owner_name;
         leave(request.requester, request.sequence);
         if (response.ok) {
             ++served_requests_;
@@ -727,6 +737,10 @@ class DeviceRelay::Impl {
     static constexpr size_t kRefusals =
         static_cast<size_t>(Refusal::kOther) + 1;
     static constexpr int64_t kRefusalLogIntervalMs = 10000;
+    // Between fence attempts after a lost direct reply: doubling up to the
+    // last.
+    static constexpr std::chrono::milliseconds kFirstFenceBackoff{100};
+    static constexpr std::chrono::milliseconds kLastFenceBackoff{5000};
 
     // In order of severity: an operation's outcome is the worst of its
     // rounds'.
@@ -1101,6 +1115,10 @@ class DeviceRelay::Impl {
             clients.erase(rpc_endpoint);
             return Outcome::kUnknown;
         }
+        if (!result->owner.empty()) {
+            std::lock_guard<std::mutex> lock(peers_mutex_);
+            owners_[rpc_endpoint] = result->owner;
+        }
         if (!result->ok && result->direct_failed && direct_refused) {
             VLOG(1) << "Device relay: " << rpc_endpoint
                     << " cannot serve directly: " << result->error;
@@ -1301,32 +1319,88 @@ class DeviceRelay::Impl {
             request.ranges.push_back({piece.local, piece.remote, piece.length});
         Outcome outcome = call(peer.rpc_endpoint, request, clients, &refused);
         if (refused) return Outcome::kRedo;
-        if (outcome == Outcome::kUnknown &&
-            fencePeer(peer.rpc_endpoint, request.sequence))
-            outcome = Outcome::kRedo;
         if (outcome == Outcome::kUnknown) {
-            // No slot to retire: the buffers are the caller's, and the
-            // operation fails as a transfer engine transfer that timed out
-            // would.
-            LOG(ERROR) << "Device relay lost the outcome of a direct request "
-                          "to "
-                       << peer.rpc_endpoint
-                       << ": the peer may still reach the buffers it names";
+            outcome =
+                fencePeer(peer.rpc_endpoint, request.sequence)
+                    ? Outcome::kRedo
+                    : settleLostDirect(peer.rpc_endpoint, request.sequence,
+                                       ownerOf(peer.rpc_endpoint));
         }
         if (outcome != Outcome::kDone) suspend(endpoint);
         return outcome;
+    }
+
+    // A direct request whose reply was lost and that the owner could not be
+    // made to fence: the owner may still read or write the caller's
+    // buffers, and there is no slot of this client to retire instead. So
+    // the operation does not end yet: the request is fenced again, with
+    // backoff, until the owner confirms it is over (kRedo), or the master no
+    // longer counts the owner (its segment unmounted, as once its client's
+    // TTL expired), or this relay stops. Only then does it fail (kUnknown).
+    Outcome settleLostDirect(const std::string& rpc_endpoint, uint64_t sequence,
+                             const std::string& owner) {
+        auto delay = kFirstFenceBackoff;
+        for (uint64_t attempt = 1;; ++attempt) {
+            if (ownerGone(owner)) {
+                LOG(ERROR) << "Device relay: the master no longer counts "
+                           << owner << " (" << rpc_endpoint
+                           << "); its direct request " << sequence
+                           << " fails after " << attempt << " fence attempt(s)";
+                return Outcome::kUnknown;
+            }
+            if (attempt == 1 || attempt % 10 == 0) {
+                LOG(WARNING)
+                    << "Device relay cannot fence direct request " << sequence
+                    << " at " << rpc_endpoint << " (owner " << owner
+                    << "), attempt " << attempt << "; the operation waits";
+            }
+            {
+                std::unique_lock<std::mutex> lock(queue_mutex_);
+                if (queue_cv_.wait_for(lock, delay,
+                                       [this] { return stopping_; })) {
+                    LOG(ERROR) << "Device relay stopping with direct request "
+                               << sequence << " at " << rpc_endpoint
+                               << " unfenced; its operation fails";
+                    return Outcome::kUnknown;
+                }
+            }
+            if (fencePeer(rpc_endpoint, sequence)) return Outcome::kRedo;
+            delay = std::min(delay * 2, kLastFenceBackoff);
+        }
+    }
+
+    // Whether the master no longer counts the client whose segments are
+    // named `owner`. Unknown owners, and a relay without the hook, count as
+    // present.
+    bool ownerGone(const std::string& owner) {
+        OwnerLiveness liveness;
+        {
+            std::lock_guard<std::mutex> lock(peers_mutex_);
+            liveness = liveness_;
+        }
+        return !owner.empty() && liveness && !liveness(owner);
+    }
+
+    // The owner a relay endpoint named in its replies; empty until one came.
+    std::string ownerOf(const std::string& rpc_endpoint) {
+        std::lock_guard<std::mutex> lock(peers_mutex_);
+        auto it = owners_.find(rpc_endpoint);
+        return it == owners_.end() ? std::string() : it->second;
     }
 
     // One round. Directly when its buffers allow it and the peer can open
     // them; else through a slot here: the staging copies and the peer's
     // part. A slot for every round rather than for the operation, so that
     // one large transfer goes over all devices too; a device buffer keeps
-    // to its own device while that has a slot free.
+    // to its own device while that has a slot free. A direct round also
+    // needs the peer's owner name, which its replies carry: the first round
+    // to a peer goes through a slot.
     Outcome runRound(const Job& job, const Round& round, Clients& clients) {
         const std::string& endpoint = job.op.transfers[round.transfer].endpoint;
         const CachedPeer known = lookup(endpoint);
         if (!relayable(known)) return Outcome::kRedo;
-        if (round.direct && !known.direct_refused) {
+        if (round.direct && !known.direct_refused &&
+            !ownerOf(known.peer->rpc_endpoint).empty()) {
             bool refused = false;
             const Outcome outcome = directRound(job, round, endpoint,
                                                 *known.peer, clients, refused);
@@ -1503,6 +1577,9 @@ class DeviceRelay::Impl {
     std::mutex peers_mutex_;
     std::unordered_map<std::string, CachedPeer> peers_;
     PeerResolver resolver_;
+    OwnerLiveness liveness_;
+    // The owner name each relay endpoint gave in its replies.
+    std::unordered_map<std::string, std::string> owners_;
 
     std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
@@ -1561,6 +1638,10 @@ void DeviceRelay::removeRegion(void* base) { impl_->removeRegion(base); }
 
 void DeviceRelay::setPeerResolver(PeerResolver resolver) {
     impl_->setPeerResolver(std::move(resolver));
+}
+
+void DeviceRelay::setOwnerLiveness(OwnerLiveness liveness) {
+    impl_->setOwnerLiveness(std::move(liveness));
 }
 
 DeviceRelay::Route DeviceRelay::route(const std::string& endpoint,

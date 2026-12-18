@@ -54,7 +54,7 @@ namespace mooncake::store {
 // Only the owner's side has to be host memory. A target in device memory of
 // the peer is never relayed: the device transport reaches it in one hop.
 //
-// With DeviceRelayOptions::direct (on by default), when that device memory
+// With DeviceRelayOptions::direct (off by default), when that device memory
 // is registered with the transfer engine under a share handle the owner can
 // open, the owner moves its slot straight from or into it:
 //
@@ -137,7 +137,15 @@ struct DeviceRelayOptions {
     // peer moves its slot straight from or into those buffers over the
     // device link, which saves a copy on this side and the slot. When the
     // peer cannot open them, the round goes through a slot here as before.
-    bool direct = true;
+    // Off by default: when the reply to a direct request is lost and the
+    // owner cannot be fenced, the operation waits (fencing again, with
+    // backoff) until the owner answers or the master no longer counts it
+    // (setOwnerLiveness), since the owner may still write the caller's
+    // buffers and there is no slot to retire instead.
+    bool direct = false;
+    // This client's segment name on the master (its local hostname), given
+    // to requesters in replies so that they can ask the master about it.
+    std::string owner_name;
     std::chrono::milliseconds rpc_timeout{60000};
     // How long a peer that failed, or has no relay, is left alone, and how
     // long what is known about a peer is trusted.
@@ -280,6 +288,15 @@ class DeviceRelay {
     using PeerResolver =
         std::function<std::optional<Peer>(const std::string& endpoint)>;
     void setPeerResolver(PeerResolver resolver);
+
+    // Whether the master still counts the client whose segments are named
+    // `owner` (DeviceRelayOptions::owner_name of that peer): false once none
+    // of them is mounted, as after its client's TTL expired. Asked after a
+    // direct request's reply was lost and the owner could not be fenced.
+    // Without it, such a request is fenced again until it is, or the relay
+    // stops.
+    using OwnerLiveness = std::function<bool(const std::string& owner)>;
+    void setOwnerLiveness(OwnerLiveness liveness);
 
     // Where a transfer between `slices` and [remote, remote + length) of
     // `endpoint` goes.

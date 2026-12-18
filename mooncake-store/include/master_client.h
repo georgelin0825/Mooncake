@@ -505,6 +505,11 @@ class MasterClient {
     [[nodiscard]] tl::expected<SegmentStatus, ErrorCode> QuerySegmentStatusById(
         const UUID& segment_id);
 
+    // The status of a memory segment by its name (a client's local
+    // hostname); SEGMENT_NOT_FOUND once none of that name is mounted.
+    [[nodiscard]] tl::expected<SegmentStatus, ErrorCode> QuerySegmentStatus(
+        const std::string& segment_name);
+
     [[nodiscard]] tl::expected<GetStorageConfigResponse, ErrorCode>
     GetStorageConfig();
 
