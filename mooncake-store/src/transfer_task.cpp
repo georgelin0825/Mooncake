@@ -2135,7 +2135,8 @@ TransferFuture TransferSubmitter::refusedTransfer(
 namespace {
 
 // The batches one batch was cut into, completing as one: with the first
-// error any of them reports.
+// error any of them reports, once all of them are done. The batch is not
+// atomic: a part that fails does not undo what the others moved.
 class SplitBatchOperationState final : public OperationState {
    public:
     SplitBatchOperationState(std::vector<TransferFuture> parts,
@@ -2209,7 +2210,13 @@ std::optional<TransferFuture> TransferSubmitter::submitBatchByPath(
         auto future =
             submitBatch(group, group_slices, op_code, intent, &group_routes);
         if (!future) {
-            // What went already uses the caller's memory until it is done.
+            // Not atomic: the parts submitted already run on, and use the
+            // caller's memory until they are done. They are waited for, so
+            // that nothing still reads or writes the caller's buffers when
+            // the batch fails; what they moved stays moved (a get's buffers
+            // filled, a put's replicas written, in part). The caller sees
+            // the failure: a failed put is revoked as any other, and the
+            // buffers of a failed get hold no defined content.
             for (auto& part : parts) (void)part.get();
             return std::nullopt;
         }
@@ -2218,7 +2225,14 @@ std::optional<TransferFuture> TransferSubmitter::submitBatchByPath(
     if (parts.empty()) return std::nullopt;
     VLOG(1) << "Batch of " << replicas.size() << " replicas cut into "
             << parts.size() << " batches by path";
-    const TransferStrategy strategy = parts.front().strategy();
+    // One strategy for the whole: the parts' when they agree, else
+    // TRANSFER_ENGINE, so that a mixed batch is never taken for an
+    // in-process copy or a relayed one.
+    TransferStrategy strategy = parts.front().strategy();
+    for (const auto& part : parts) {
+        if (part.strategy() != strategy)
+            strategy = TransferStrategy::TRANSFER_ENGINE;
+    }
     return TransferFuture(
         std::make_shared<SplitBatchOperationState>(std::move(parts), strategy));
 }

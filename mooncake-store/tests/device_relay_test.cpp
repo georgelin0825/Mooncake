@@ -1420,6 +1420,8 @@ TEST_F(DeviceRelaySubmitterTest, MixedBatchTakesEachReplicaItsOwnWay) {
     auto put =
         submitter->submit_batch(replicas, slices, TransferRequest::WRITE);
     ASSERT_TRUE(put);
+    // Parts of three strategies: reported as the transfer engine's.
+    EXPECT_EQ(put->strategy(), TransferStrategy::TRANSFER_ENGINE);
     ASSERT_EQ(put->get(), ErrorCode::OK);
     EXPECT_EQ(std::memcmp(requester.region + 100, own.data(), own.size()), 0);
     EXPECT_EQ(std::memcmp(owner.region, dram.data(), dram.size()), 0);
@@ -1454,6 +1456,30 @@ TEST_F(DeviceRelaySubmitterTest, MixedBatchTakesEachReplicaItsOwnWay) {
     ASSERT_EQ(direct->get(), ErrorCode::OK);
     EXPECT_EQ(hbm3, hbm);
     EXPECT_EQ(requester.relay->stats().relayed_ops, 2u);
+}
+
+// A cut batch is not atomic. When a later part cannot be submitted, the
+// parts submitted before are waited for before the batch fails: none of
+// them still uses the caller's memory, and what they moved stays moved.
+TEST_F(DeviceRelaySubmitterTest,
+       CutBatchThatCannotBeSubmittedWaitsForItsParts) {
+    startSubmitter();
+    auto own = pattern(5000, 64), dram = pattern(kSlot + 9, 65),
+         lost = pattern(100, 66);
+    // The last replica names a segment that cannot be opened: its part, the
+    // transfer engine's, comes last and fails to submit.
+    std::vector<Replica::Descriptor> replicas{
+        ownReplica(0, own.size()), replica(0, dram.size()),
+        replicaAt("127.0.0.1:1", 4096, lost.size())};
+    std::vector<std::vector<Slice>> slices{{{own.data(), own.size()}},
+                                           {{dram.data(), dram.size()}},
+                                           {{lost.data(), lost.size()}}};
+    EXPECT_FALSE(
+        submitter->submit_batch(replicas, slices, TransferRequest::WRITE));
+    // Done by the time the batch failed.
+    EXPECT_EQ(std::memcmp(requester.region, own.data(), own.size()), 0);
+    EXPECT_EQ(std::memcmp(owner.region, dram.data(), dram.size()), 0);
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 1u);
 }
 
 // A cut batch routes each replica once: its parts are not routed again.
