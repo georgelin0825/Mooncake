@@ -1,12 +1,13 @@
 #include "device/accelerator_registry.h"
+#include "device/copy_streams.h"
 #include "pinned_host_buffer.h"
 
 #include "cuda_alike.h"
 #include "environ.h"
 #include "environment_variables.h"
 
-#include <unordered_map>
-#include <unordered_set>
+#include <atomic>
+#include <cstdlib>
 
 #if defined(USE_HIP)
 
@@ -26,21 +27,49 @@ bool UseLegacySyncCopy() {
     return legacy;
 }
 
+// Set once the process has begun to exit. The handler is registered after
+// the HIP runtime came up, so it runs before the runtime's own teardown;
+// copy streams of threads that end after that are left alone.
+std::atomic<bool> g_process_exiting{false};
+
+void MarkProcessExiting() { g_process_exiting.store(true); }
+
+class HipCopyStreamRuntime final : public CopyStreamRuntime {
+   public:
+    void* CreateStream(int32_t) override {
+        static const bool registered = std::atexit(MarkProcessExiting) == 0;
+        (void)registered;
+        hipStream_t stream = nullptr;
+        if (hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) !=
+            hipSuccess) {
+            hipGetLastError();
+            return nullptr;
+        }
+        return stream;
+    }
+    bool Synchronize(void* stream) override {
+        if (hipStreamSynchronize(static_cast<hipStream_t>(stream)) !=
+            hipSuccess) {
+            hipGetLastError();
+            return false;
+        }
+        return true;
+    }
+    void DestroyStream(void* stream) override {
+        if (hipStreamDestroy(static_cast<hipStream_t>(stream)) != hipSuccess)
+            hipGetLastError();
+    }
+    bool Alive() const override { return !g_process_exiting.load(); }
+};
+
 // One non-blocking stream per (thread, device). A copy on it neither waits
 // for nor holds up work other threads of the process put on the null stream.
-// Streams live as long as their thread; none is destroyed at exit, when the
-// runtime may already be gone.
-hipStream_t ThreadCopyStream(int device_id) {
-    thread_local std::unordered_map<int, hipStream_t> streams;
-    auto it = streams.find(device_id);
-    if (it != streams.end()) return it->second;
-    hipStream_t stream = nullptr;
-    if (hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) != hipSuccess) {
-        hipGetLastError();
-        stream = nullptr;
-    }
-    streams.emplace(device_id, stream);
-    return stream;
+// The streams are destroyed when their thread exits.
+ThreadCopyStreams& ThreadStreams() {
+    // Never destroyed: threads may end after static destructors ran.
+    static auto* runtime = new HipCopyStreamRuntime();
+    thread_local ThreadCopyStreams streams(*runtime);
+    return streams;
 }
 
 // hipMemcpy, waited for. hipMemcpy can return before the copy has finished:
@@ -56,13 +85,6 @@ bool BlockingCopy(void* dst, const void* src, size_t size, hipMemcpyKind kind) {
         return false;
     }
     return true;
-}
-
-// The streams this thread enqueued copies on since its last
-// SynchronizeCopies().
-std::unordered_set<hipStream_t>& PendingCopyStreams() {
-    thread_local std::unordered_set<hipStream_t> pending;
-    return pending;
 }
 
 hipMemcpyKind CopyKind(CopyDirection direction) {
@@ -140,7 +162,8 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
             hipGetLastError();
             device_id = -1;
         }
-        hipStream_t stream = ThreadCopyStream(device_id);
+        auto stream =
+            static_cast<hipStream_t>(ThreadStreams().Stream(device_id));
         if (stream == nullptr) {
             return BlockingCopy(dst, src, size, kind);
         }
@@ -165,13 +188,13 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
             hipGetLastError();
             device_id = -1;
         }
-        hipStream_t stream = ThreadCopyStream(device_id);
+        // Pending before the enqueue: SynchronizeCopies() then also waits for
+        // whatever of a failed one may have started.
+        auto stream =
+            static_cast<hipStream_t>(ThreadStreams().PendingStream(device_id));
         if (stream == nullptr) {
             return Copy(dst, src, size, direction);
         }
-        // Pending before the enqueue: SynchronizeCopies() then also waits for
-        // whatever of a failed one may have started.
-        PendingCopyStreams().insert(stream);
         if (hipMemcpyAsync(dst, src, size, CopyKind(direction), stream) !=
             hipSuccess) {
             hipGetLastError();
@@ -181,16 +204,7 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
     }
 
     bool SynchronizeCopies() const override {
-        bool ok = true;
-        auto& pending = PendingCopyStreams();
-        for (hipStream_t stream : pending) {
-            if (hipStreamSynchronize(stream) != hipSuccess) {
-                hipGetLastError();
-                ok = false;
-            }
-        }
-        pending.clear();
-        return ok;
+        return ThreadStreams().SynchronizePending();
     }
 
     PinnedHostBuffer AllocatePinnedHost(size_t size) const override {
