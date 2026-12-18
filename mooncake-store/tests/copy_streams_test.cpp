@@ -39,6 +39,16 @@ class FakeRuntime final : public CopyStreamRuntime {
         if (fail_streams) return nullptr;
         return reinterpret_cast<void*>(++next_);
     }
+    void* CreateEvent(int32_t device) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        log.push_back("event " + std::to_string(device));
+        return reinterpret_cast<void*>(++next_);
+    }
+    bool WaitForNullStream(void* stream, void* event) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        log.push_back("wait " + name(stream) + " " + name(event));
+        return !fail_waits;
+    }
     bool Synchronize(void* stream) override {
         std::lock_guard<std::mutex> lock(mutex_);
         log.push_back("sync " + name(stream));
@@ -47,6 +57,10 @@ class FakeRuntime final : public CopyStreamRuntime {
     void DestroyStream(void* stream) override {
         std::lock_guard<std::mutex> lock(mutex_);
         log.push_back("destroy " + name(stream));
+    }
+    void DestroyEvent(void* event) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        log.push_back("destroy event " + name(event));
     }
     bool Alive() const override { return alive; }
 
@@ -61,6 +75,7 @@ class FakeRuntime final : public CopyStreamRuntime {
     std::vector<std::string> log;
     std::atomic<bool> alive{true};
     bool fail_streams = false;
+    bool fail_waits = false;
 
    private:
     std::mutex mutex_;
@@ -114,6 +129,61 @@ TEST(ThreadCopyStreamsTest, PendingStreamsAreWaitedForOnceEach) {
     // Nothing pending any more.
     EXPECT_TRUE(streams.SynchronizePending());
     EXPECT_TRUE(runtime.take().empty());
+}
+
+// A buffer filled by a kernel on the null stream is copied only after it:
+// every copy waited for at once first waits for the null stream's work.
+TEST(ThreadCopyStreamsTest, EveryCopyWaitsForTheNullStreamFirst) {
+    FakeRuntime runtime;
+    ThreadCopyStreams streams(runtime);
+    void* stream = streams.OrderedStream(0);
+    EXPECT_EQ(streams.OrderedStream(0), stream);
+    EXPECT_EQ(runtime.take(),
+              (Log{"stream 0", "event 0", "wait 1 2", "wait 1 2"}));
+}
+
+// The copies of one task are ordered once, by its first copy of a device.
+TEST(ThreadCopyStreamsTest, QueuedCopiesOfATaskWaitOnce) {
+    FakeRuntime runtime;
+    ThreadCopyStreams streams(runtime);
+    void* stream = streams.PendingStream(0);
+    EXPECT_EQ(streams.PendingStream(0), stream);
+    EXPECT_EQ(streams.PendingStream(0), stream);
+    void* other = streams.PendingStream(1);
+    EXPECT_EQ(runtime.take(), (Log{"stream 0", "event 0", "wait 1 2",
+                                   "stream 1", "event 1", "wait 3 4"}));
+    EXPECT_TRUE(streams.SynchronizePending());
+    EXPECT_EQ(runtime.take(), (Log{"sync 1", "sync 3"}));
+    // The next task orders it again.
+    EXPECT_EQ(streams.PendingStream(0), stream);
+    EXPECT_EQ(runtime.take(), (Log{"wait 1 2"}));
+    (void)other;
+}
+
+// A stream that cannot be ordered is not used: the caller copies on the null
+// stream instead.
+TEST(ThreadCopyStreamsTest, AStreamThatCannotWaitIsNotUsed) {
+    FakeRuntime runtime;
+    runtime.fail_waits = true;
+    ThreadCopyStreams streams(runtime);
+    EXPECT_EQ(streams.OrderedStream(0), nullptr);
+    EXPECT_EQ(streams.PendingStream(0), nullptr);
+    runtime.take();
+    EXPECT_TRUE(streams.SynchronizePending());
+    EXPECT_TRUE(runtime.take().empty());
+}
+
+TEST(ThreadCopyStreamsTest, EventsGoWithTheirThread) {
+    FakeRuntime runtime;
+    std::thread worker([&runtime] {
+        thread_local ThreadCopyStreams streams(runtime);
+        streams.OrderedStream(2);
+    });
+    worker.join();
+    Log log = runtime.take();
+    std::sort(log.begin(), log.end());
+    EXPECT_EQ(log, (Log{"destroy 1", "destroy event 2", "event 2", "stream 2",
+                        "wait 1 2"}));
 }
 
 TEST(ThreadCopyStreamsTest, AStreamThatCannotBeMadeIsNotTriedAgain) {

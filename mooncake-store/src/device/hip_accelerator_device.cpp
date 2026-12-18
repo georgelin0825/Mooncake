@@ -47,6 +47,28 @@ class HipCopyStreamRuntime final : public CopyStreamRuntime {
         }
         return stream;
     }
+    void* CreateEvent(int32_t) override {
+        hipEvent_t event = nullptr;
+        if (hipEventCreateWithFlags(&event, hipEventDisableTiming) !=
+            hipSuccess) {
+            hipGetLastError();
+            return nullptr;
+        }
+        return event;
+    }
+    // hipMemcpy ran on the null stream, after whatever was queued there (a
+    // kernel filling the source); a non-blocking stream is not ordered after
+    // it unless told so.
+    bool WaitForNullStream(void* stream, void* event) override {
+        auto hip_event = static_cast<hipEvent_t>(event);
+        if (hipEventRecord(hip_event, nullptr) != hipSuccess ||
+            hipStreamWaitEvent(static_cast<hipStream_t>(stream), hip_event,
+                               0) != hipSuccess) {
+            hipGetLastError();
+            return false;
+        }
+        return true;
+    }
     bool Synchronize(void* stream) override {
         if (hipStreamSynchronize(static_cast<hipStream_t>(stream)) !=
             hipSuccess) {
@@ -59,12 +81,17 @@ class HipCopyStreamRuntime final : public CopyStreamRuntime {
         if (hipStreamDestroy(static_cast<hipStream_t>(stream)) != hipSuccess)
             hipGetLastError();
     }
+    void DestroyEvent(void* event) override {
+        if (hipEventDestroy(static_cast<hipEvent_t>(event)) != hipSuccess)
+            hipGetLastError();
+    }
     bool Alive() const override { return !g_process_exiting.load(); }
 };
 
-// One non-blocking stream per (thread, device). A copy on it neither waits
-// for nor holds up work other threads of the process put on the null stream.
-// The streams are destroyed when their thread exits.
+// One non-blocking stream per (thread, device). A copy on it waits for what
+// the null stream has queued before it (as hipMemcpy did), but does not
+// hold up work queued there later. The streams, and the events that order
+// them, are destroyed when their thread exits.
 ThreadCopyStreams& ThreadStreams() {
     // Never destroyed: threads may end after static destructors ran.
     static auto* runtime = new HipCopyStreamRuntime();
@@ -163,7 +190,7 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
             device_id = -1;
         }
         auto stream =
-            static_cast<hipStream_t>(ThreadStreams().Stream(device_id));
+            static_cast<hipStream_t>(ThreadStreams().OrderedStream(device_id));
         if (stream == nullptr) {
             return BlockingCopy(dst, src, size, kind);
         }
@@ -189,7 +216,9 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
             device_id = -1;
         }
         // Pending before the enqueue: SynchronizeCopies() then also waits for
-        // whatever of a failed one may have started.
+        // whatever of a failed one may have started. The first copy of a
+        // device since the last SynchronizeCopies() also orders the stream
+        // after the null stream's work so far.
         auto stream =
             static_cast<hipStream_t>(ThreadStreams().PendingStream(device_id));
         if (stream == nullptr) {
