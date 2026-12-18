@@ -245,6 +245,11 @@ struct RpcNameTraits<&MasterRpcContract::QuerySegmentStatusById> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::QuerySegmentStatus> {
+    static constexpr const char* value = "QuerySegmentStatus";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::GetStorageConfig> {
     static constexpr const char* value = "GetStorageConfig";
 };
@@ -1304,6 +1309,18 @@ tl::expected<SegmentStatus, ErrorCode> MasterClient::QuerySegmentStatusById(
     auto result =
         invoke_rpc<&MasterRpcContract::QuerySegmentStatusById, SegmentStatus>(
             segment_id);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<SegmentStatus, ErrorCode> MasterClient::QuerySegmentStatus(
+    const std::string& segment_name) {
+    ScopedVLogTimer timer(1, "MasterClient::QuerySegmentStatus");
+    timer.LogRequest("segment_name=", segment_name);
+
+    auto result =
+        invoke_rpc<&MasterRpcContract::QuerySegmentStatus, SegmentStatus>(
+            segment_name);
     timer.LogResponseExpected(result);
     return result;
 }

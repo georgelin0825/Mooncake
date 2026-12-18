@@ -272,6 +272,15 @@ struct TransferSubmitterEnvironmentVariables {
     // Keep the raw string to preserve the legacy token set, whitespace,
     // invalid-value fallback, and warning behavior.
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_MEMCPY);
+    // Threads copying a client's local transfers (1-16). Preserve the raw
+    // value in invalid-value warnings.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_MEMCPY_WORKERS);
+};
+
+struct HipCopyEnvironmentVariables {
+    // Copies with a blocking hipMemcpy on the null stream instead of the
+    // calling thread's non-blocking stream.
+    MC_DEFINE_ENV_VAR(bool, MC_HIP_COPY_SYNC);
 };
 
 struct DeviceRelayEnvironmentVariables {
@@ -284,6 +293,34 @@ struct DeviceRelayEnvironmentVariables {
     MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_SAME_HOST);
     MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_MIN_BYTES);
     MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_DEVICE_SOURCE);
+    // Rounds of one relayed operation that run at once (1-64).
+    MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT);
+    // Registered device buffers skip the requester's slot (default off).
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_DIRECT);
+    // Host memory of another host goes through the relay or fails: never
+    // through the transfer engine, which could take the network.
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_STRICT);
+    // Port of the relay service; unset or 0 takes a free one.
+    MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_PORT);
+    // Tests only: stage in host memory on this many simulated devices.
+    MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_HOST_STAGING);
+    // Tests only, with host staging: every buffer counts as memory of this
+    // device.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_DEVICE_RELAY_SIM_DEVICE);
+    // Tests only, with host staging: "<segment or host>=<host>:<port>,...".
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_DEVICE_RELAY_PEERS);
+};
+
+struct DeviceSegmentEnvironmentVariables {
+    // Device ordinal whose memory holds this client's global segment
+    // (protocol "hip"); unset keeps the segment in host memory.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_SEGMENT_DEVICE);
+};
+
+struct PlacementEnvironmentVariables {
+    // Master: a put naming preferred segments goes to those segments only,
+    // tried in the order named.
+    MC_DEFINE_ENV_VAR(bool, MC_MASTER_STRICT_PREFERRED_SEGMENTS);
 };
 
 struct FilereadWorkerPoolEnvironmentVariables {

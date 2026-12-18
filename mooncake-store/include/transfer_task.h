@@ -26,6 +26,8 @@ namespace mooncake {
 
 namespace store {
 class DeviceRelay;
+enum class DeviceRelayRoute;
+enum class DeviceRelayRefusal;
 }  // namespace store
 
 /**
@@ -422,11 +424,26 @@ struct MemcpyTask {
         : operations(std::move(ops)), state(std::move(s)) {}
 };
 
+// Threads of a MemcpyWorkerPool: MC_STORE_MEMCPY_WORKERS (1-16), or
+// `default_workers` when it is unset or cannot be read.
+int MemcpyWorkerCount(int default_workers);
+
+// The worker count when MC_STORE_MEMCPY_WORKERS is unset: 1, so that local
+// copy tasks run in the order they were submitted.
+int DefaultMemcpyWorkers();
+
+// Whether the in-process copy (LOCAL_MEMCPY) serves a replica in this
+// process's own segment when MC_STORE_MEMCPY is unset: on when the engine
+// is TCP only, where its own path is TCP loopback, and on when it has the
+// HIP transport, where the in-process copy is the GPU's copy engine without
+// the engine's batch path; off otherwise (RDMA loopback is kept).
+bool LocalMemcpyByDefault(bool tcp_only, bool hip_transport);
+
 /**
  * @brief Thread pool for asynchronous memcpy operations
  *
- * This class manages a single worker thread that executes memcpy operations
- * asynchronously.
+ * This class manages the worker threads (MemcpyWorkerCount()) that execute
+ * memcpy operations asynchronously.
  */
 class MemcpyWorkerPool {
    public:
@@ -844,10 +861,38 @@ class TransferSubmitter {
         uint64_t offset;
     };
     // Nullopt when the relay does not take the transfer, which then goes to
-    // the transfer engine as usual.
+    // the transfer engine as usual. `routes`, one per part, are routes the
+    // caller computed already: they are not computed again.
     std::optional<TransferFuture> submitDeviceRelay(
         const std::vector<DeviceRelayPart>& parts,
-        TransferRequest::OpCode op_code, TransferIntent intent);
+        TransferRequest::OpCode op_code, TransferIntent intent,
+        const std::vector<store::DeviceRelayRoute>* routes = nullptr);
+    // submit_batch(), with the relay's route of every replica when a caller
+    // that cut a batch computed them already.
+    std::optional<TransferFuture> submitBatch(
+        const std::vector<Replica::Descriptor>& replicas,
+        std::vector<std::vector<Slice>>& all_slices,
+        TransferRequest::OpCode op_code, TransferIntent intent,
+        const std::vector<store::DeviceRelayRoute>* routes);
+    // Where `part` goes as a whole: the relay, the engine, or with the
+    // strict relay nowhere (`reason` says why).
+    store::DeviceRelayRoute relayRoute(const DeviceRelayPart& part,
+                                       store::DeviceRelayRefusal* reason) const;
+    // A transfer the strict relay fails: counted, logged, and done with
+    // UNAVAILABLE_IN_CURRENT_MODE.
+    TransferFuture refusedTransfer(store::DeviceRelayRefusal reason,
+                                   const std::string& endpoint);
+
+    // The path each replica of a batch takes. A batch whose replicas take
+    // different paths (a client's own segment, another host's DRAM through
+    // the relay, device memory over the device transport) is cut into one
+    // batch per path.
+    enum class BatchPath { kLocalMemcpy = 0, kDeviceRelay = 1, kEngine = 2 };
+    std::optional<TransferFuture> submitBatchByPath(
+        const std::vector<Replica::Descriptor>& replicas,
+        const std::vector<std::vector<Slice>>& all_slices,
+        const std::vector<BatchPath>& paths, TransferRequest::OpCode op_code,
+        TransferIntent intent);
 };
 
 }  // namespace mooncake
