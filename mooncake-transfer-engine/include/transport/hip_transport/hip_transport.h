@@ -59,6 +59,16 @@ class HipTransport : public Transport {
     // i.e. the buffer is reachable even though it lives on another host.
     static bool isFabricReachable(const std::string& shm_name);
 
+    // `dest_addr`, an address in segment `target_id`, as mapped into this
+    // process for the current device, mapping the buffer first if needed.
+    // For a client that copies to or from a peer's registered device memory
+    // itself (the Store's device relay serving a request in one hop). 0 on
+    // success.
+    int mapRemoteAddress(uint64_t& dest_addr, uint64_t length,
+                         uint64_t target_id) {
+        return relocateSharedMemoryAddress(dest_addr, length, target_id);
+    }
+
    protected:
     int install(std::string& local_server_name,
                 std::shared_ptr<TransferMetadata> meta,

@@ -43,6 +43,8 @@ struct DeviceRelayConfig {
     std::optional<int32_t> simulated_device;
     // Tests only, with host staging: relay endpoints by segment or host.
     std::unordered_map<std::string, std::string> peers;
+    // Serve a request in one hop when the requester's slot is mapped here.
+    bool one_hop = true;
 
     static DeviceRelayConfig FromEnvironment();
 };

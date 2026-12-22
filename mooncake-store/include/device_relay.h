@@ -95,6 +95,19 @@ class DeviceRelayStaging {
     virtual int32_t deviceOf(const void* address) const {
         return isDeviceMemory(address) ? deviceId() : -1;
     }
+
+    // One copy of a batch: host or device memory of this process on either
+    // side, or device memory of a peer mapped into this process.
+    struct CopyPiece {
+        void* dst;
+        const void* src;
+        size_t length;
+    };
+    // Copies all pieces on this staging's device and returns once every one
+    // has landed, ordered after work already queued on the device's null
+    // stream like copyIn / copyOut. False when this staging has no batched
+    // copy or a piece failed; the caller then copies piece by piece.
+    virtual bool copyBatch(const std::vector<CopyPiece>&) { return false; }
 };
 
 // `bytes` of device memory on each of `devices`, or on every device the
@@ -146,6 +159,12 @@ struct DeviceRelayOptions {
     // This client's segment name on the master (its local hostname), given
     // to requesters in replies so that they can ask the master about it.
     std::string owner_name;
+    // Serve a request in one hop: copy straight between the host segment and
+    // the requester's slot as mapped into this process, instead of moving the
+    // requester's slot into a slot here first. Taken when the device
+    // transport maps the requester's slot; otherwise the request goes through
+    // a slot here as before.
+    bool one_hop = true;
     std::chrono::milliseconds rpc_timeout{60000};
     // How long a peer that failed, or has no relay, is left alone, and how
     // long what is known about a peer is trusted.
@@ -221,6 +240,8 @@ struct DeviceRelayStats {
                    device_source + relay_failed + other;
         }
     } refused;
+    // Served requests copied in one hop (DeviceRelayOptions::one_hop).
+    uint64_t one_hop_requests = 0;
     // Bytes staged on each device, for either role.
     struct Device {
         int32_t device_id = 0;

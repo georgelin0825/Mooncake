@@ -309,6 +309,8 @@ struct DeviceRelayEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_DEVICE_RELAY_SIM_DEVICE);
     // Tests only, with host staging: "<segment or host>=<host>:<port>,...".
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_DEVICE_RELAY_PEERS);
+    // Serve a request in one hop when the requester's slot maps here.
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_ONE_HOP);
 };
 
 struct DeviceSegmentEnvironmentVariables {

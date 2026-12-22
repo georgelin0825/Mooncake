@@ -1303,6 +1303,7 @@ void Client::InitDeviceRelay() {
     options.strict = config.strict;
     options.host_staging = config.host_staging_devices > 0;
     options.peers = config.peers;
+    options.one_hop = config.one_hop;
     auto relay = std::make_shared<store::DeviceRelay>(
         transfer_engine_, std::move(stagings), options, GetSegmentEndpoint());
     // A peer whose segments the master no longer has (unmounted, or its
