@@ -333,8 +333,13 @@ class HipRelayBatchRuntime {
     // MC_HIP_MEMCPY_BATCH, as the HIP transport reads it: unset or any value
     // but empty or "0" keeps hipMemcpyBatchAsync; read once per process.
     bool UseBatch() const {
-        static const bool use = device_relay_detail::RelayUseBatch(
-            std::getenv("MC_HIP_MEMCPY_BATCH"));
+        static const bool use = [] {
+            const bool enabled = device_relay_detail::RelayUseBatch(
+                std::getenv("MC_HIP_MEMCPY_BATCH"));
+            LOG(INFO) << "HIP relay memcpy_batch=" << enabled
+                      << " stream=nonblocking";
+            return enabled;
+        }();
         return use;
     }
 };

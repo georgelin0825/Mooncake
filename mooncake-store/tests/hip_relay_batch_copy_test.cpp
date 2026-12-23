@@ -45,7 +45,12 @@ class FakeHipRuntime {
         Add("wait " + std::to_string(flags));
         return fail == "wait" ? hipErrorInvalidValue : hipSuccess;
     }
-    hipError_t CopyAsync(void* dst, const void* src, size_t size, hipStream_t) {
+    hipError_t CopyAsync(void* dst, const void* src, size_t size,
+                         hipStream_t stream) {
+        {
+            std::lock_guard lock(mutex_);
+            copy_streams_.push_back(stream);
+        }
         Add("async " + std::to_string(size));
         if (fail == "async") return hipErrorInvalidValue;
         if (++async_calls_ == async_fail_at) return hipErrorInvalidValue;
@@ -99,6 +104,10 @@ class FakeHipRuntime {
     }
     bool Alive() const { return alive; }
     bool UseBatch() const { return use_batch; }
+    std::vector<hipStream_t> CopyStreams() {
+        std::lock_guard lock(mutex_);
+        return copy_streams_;
+    }
 
     bool WaitForRetries(size_t count) {
         std::unique_lock lock(mutex_);
@@ -157,6 +166,7 @@ class FakeHipRuntime {
     size_t waits_ = 0;
     size_t permits_ = 0;
     size_t async_calls_ = 0;
+    std::vector<hipStream_t> copy_streams_;
 };
 
 using Events = std::vector<std::string>;
@@ -175,6 +185,8 @@ class HipRelayBatchCopyTest : public ::testing::Test {
 TEST_F(HipRelayBatchCopyTest, NonblockingStreamOrdersBatchAfterProducerEvent) {
     Copier copier(runtime);
     EXPECT_TRUE(copier.Copy(1, Pieces()));
+    EXPECT_EQ(runtime.CopyStreams(),
+              (std::vector<hipStream_t>(3, reinterpret_cast<hipStream_t>(1))));
     EXPECT_EQ(
         runtime.Events(),
         (Events{"device 1", "stream " + std::to_string(hipStreamNonBlocking),
@@ -503,6 +515,8 @@ TEST_F(HipRelayBatchCopyTest, BatchingOffCopiesEachPieceOnTheOrderedStream) {
     runtime.use_batch = false;
     Copier copier(runtime);
     EXPECT_TRUE(copier.Copy(1, Pieces()));
+    EXPECT_EQ(runtime.CopyStreams(),
+              (std::vector<hipStream_t>(3, reinterpret_cast<hipStream_t>(1))));
     EXPECT_EQ(
         runtime.Events(),
         (Events{"device 1", "stream " + std::to_string(hipStreamNonBlocking),
@@ -568,6 +582,58 @@ TEST_F(HipRelayBatchCopyTest, BatchingOffUnknownCompletionRetainsCall) {
     EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 2);
 }
 
+TEST_F(HipRelayBatchCopyTest, ReadySourceBatchingOffUsesOnlyAsyncCopies) {
+    runtime.use_batch = false;
+    runtime.defer_payload = true;
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.CopyInFromReadySource(0, Pieces()));
+    EXPECT_EQ(
+        runtime.Events(),
+        (Events{"device 0", "stream " + std::to_string(hipStreamNonBlocking),
+                "async 4", "async 4", "async 4", "sync"}));
+    EXPECT_EQ(runtime.CopyStreams(),
+              (std::vector<hipStream_t>(3, reinterpret_cast<hipStream_t>(1))));
+    EXPECT_EQ(runtime.PendingCopies(), 0u);
+    EXPECT_EQ(std::memcmp(destination, source, sizeof(source)), 0);
+}
+
+TEST_F(HipRelayBatchCopyTest, ReadySourceBatchingOffRefusedPrefixDrains) {
+    runtime.use_batch = false;
+    runtime.defer_payload = true;
+    runtime.async_fail_at = 2;
+    Copier copier(runtime);
+    EXPECT_FALSE(copier.CopyInFromReadySource(0, Pieces()));
+    const auto events = runtime.Events();
+    EXPECT_EQ(std::count(events.begin(), events.end(), "async 4"), 2);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 1);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "record null"), 0);
+    EXPECT_EQ(runtime.PendingCopies(), 0u);
+}
+
+TEST_F(HipRelayBatchCopyTest,
+       ReadySourceBatchingOffUnknownCompletionRetainsCall) {
+    runtime.use_batch = false;
+    runtime.sync_results = {hipErrorUnknown, hipSuccess};
+    runtime.gate_retries = true;
+    runtime.defer_payload = true;
+    auto worker = std::async(std::launch::async, [&] {
+        Copier copier(runtime);
+        return copier.CopyInFromReadySource(0, Pieces());
+    });
+    EXPECT_TRUE(runtime.WaitForRetries(1));
+    EXPECT_EQ(worker.wait_for(std::chrono::milliseconds(0)),
+              std::future_status::timeout);
+    EXPECT_EQ(runtime.PendingCopies(), 3u);
+    const auto held = runtime.Events();
+    EXPECT_EQ(std::count(held.begin(), held.end(), "destroy stream"), 0);
+    runtime.PermitRetries(SIZE_MAX);
+    EXPECT_FALSE(worker.get());
+    EXPECT_EQ(runtime.PendingCopies(), 0u);
+    const auto events = runtime.Events();
+    EXPECT_EQ(std::count(events.begin(), events.end(), "async 4"), 3);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 2);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "record null"), 0);
+}
 
 }  // namespace
 }  // namespace mooncake::store::device_relay_detail

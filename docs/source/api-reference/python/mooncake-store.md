@@ -3659,3 +3659,17 @@ For methods that return data (`get`, `get_batch`, `get_buffer`, `get_tensor`):
 4. **Configure replication** appropriately - more replicas provide better availability but use more storage
 5. **Use soft pinning** for frequently accessed objects to keep them in memory
 6. **Choose RDMA protocol** when available for maximum performance
+
+### HIP relay copy submission
+
+`MC_HIP_MEMCPY_BATCH` controls HIP batch submission in both the Transfer Engine
+and the Store device relay. The default when unset enables batching. Set the
+variable to `0` to submit each relay piece with `hipMemcpyAsync` on the same
+nonblocking stream. An empty value also disables batching, matching the
+Transfer Engine setting. Other nonempty values preserve the enabled behavior.
+The relay reads the setting once per process and logs the effective value.
+
+Disabling batching preserves source ordering and completion waits. A refused
+piece stops further submission, and previously submitted pieces are drained
+before the call returns. Unknown completion keeps buffers and slots held.
+The per-call `source_ready` contract continues to apply independently.
