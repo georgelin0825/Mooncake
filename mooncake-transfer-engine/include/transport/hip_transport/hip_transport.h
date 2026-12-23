@@ -59,14 +59,36 @@ class HipTransport : public Transport {
     // i.e. the buffer is reachable even though it lives on another host.
     static bool isFabricReachable(const std::string& shm_name);
 
+    // A range of a peer's registered memory as mapped into this process.
+    // `address` is the mapped address. `hold` keeps the mapping in place while
+    // any copy of it lives: invalidating the segment or the peer registering
+    // the range again only drops the cached reference, and the last holder
+    // unmaps. Empty `hold` for memory this process exported itself, which is
+    // used without a mapping.
+    struct MappedRange {
+        uint64_t address = 0;
+        std::shared_ptr<const void> hold;
+    };
+
+    // Maps `remote_addr`, an address in segment `target_id`, for the current
+    // device, mapping the buffer first if needed, into `range`. For a client
+    // that copies to or from a peer's registered device memory itself (the
+    // Store's device relay serving a request in one hop): it keeps `range`
+    // until its copies have completed. 0 on success.
+    int mapRemoteRange(uint64_t remote_addr, uint64_t length,
+                       uint64_t target_id, MappedRange& range);
+
     // `dest_addr`, an address in segment `target_id`, as mapped into this
-    // process for the current device, mapping the buffer first if needed.
-    // For a client that copies to or from a peer's registered device memory
-    // itself (the Store's device relay serving a request in one hop). 0 on
-    // success.
+    // process for the current device; unchanged on failure. 0 on success. The
+    // mapping is not held: the address stays valid only while the transport
+    // caches it, and invalidating the segment can unmap it under a copy still
+    // in flight. A caller whose copies can outlive that uses mapRemoteRange.
     int mapRemoteAddress(uint64_t& dest_addr, uint64_t length,
                          uint64_t target_id) {
-        return relocateSharedMemoryAddress(dest_addr, length, target_id);
+        MappedRange range;
+        const int rc = mapRemoteRange(dest_addr, length, target_id, range);
+        if (rc == 0) dest_addr = range.address;
+        return rc;
     }
 
    protected:

@@ -1599,6 +1599,22 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
     return relocate(dest_addr, length, target_id, device, mapping);
 }
 
+int HipTransport::mapRemoteRange(uint64_t remote_addr, uint64_t length,
+                                 uint64_t target_id, MappedRange& range) {
+    int device = 0;
+    if (hipGetDevice(&device) != hipSuccess) {
+        (void)hipGetLastError();
+        device = 0;
+    }
+    MappingPtr mapping;
+    uint64_t address = remote_addr;
+    int rc = relocate(address, length, target_id, device, mapping);
+    if (rc) return rc;
+    range.address = address;
+    range.hold = std::move(mapping);
+    return 0;
+}
+
 int HipTransport::bindSegment(SegmentID segment_id, int local_device) {
     auto desc = metadata_->getSegmentDescByID(segment_id);
     if (!desc) {

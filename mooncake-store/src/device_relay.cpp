@@ -980,13 +980,21 @@ class DeviceRelay::Impl {
         }
         std::vector<DeviceRelayStaging::CopyPiece> batch;
         batch.reserve(request.ranges.size());
+        // Held until copyBatch has returned, which is after every copy has
+        // completed: the requester's slot stays mapped even if its segment is
+        // invalidated or registered again meanwhile.
+        std::vector<HipTransport::MappedRange> mappings;
+        mappings.reserve(request.ranges.size());
         uint64_t bytes = 0;
         for (const auto& range : request.ranges) {
-            uint64_t mapped = request.staging_address + range.staging_offset;
-            if (hip->mapRemoteAddress(mapped, range.length, segment) != 0)
+            HipTransport::MappedRange mapped;
+            if (hip->mapRemoteRange(
+                    request.staging_address + range.staging_offset,
+                    range.length, segment, mapped) != 0)
                 return std::optional<uint64_t>{};
             void* host = reinterpret_cast<void*>(range.address);
-            void* peer = reinterpret_cast<void*>(mapped);
+            void* peer = reinterpret_cast<void*>(mapped.address);
+            mappings.push_back(std::move(mapped));
             if (request.write)
                 batch.push_back({host, peer, range.length});
             else
