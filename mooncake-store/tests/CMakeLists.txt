@@ -16,6 +16,11 @@ target_link_libraries(batch_put_from_config_test PRIVATE glog::glog gtest
                                                          gtest_main pthread)
 add_test(NAME batch_put_from_config_test COMMAND batch_put_from_config_test)
 
+add_executable(batch_get_into_config_test batch_get_into_config_test.cpp)
+target_link_libraries(batch_get_into_config_test PRIVATE glog::glog gtest
+                                                         gtest_main pthread)
+add_test(NAME batch_get_into_config_test COMMAND batch_get_into_config_test)
+
 function(add_store_test name)
   add_executable(${name} ${ARGN})
   target_include_directories(${name} PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
@@ -52,6 +57,26 @@ function(add_ha_test name)
            pthread)
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
+
+add_store_test(batch_get_into_group_test batch_get_into_group_test.cpp)
+add_test(NAME batch_get_into_group_enabled_test
+         COMMAND batch_get_into_group_test)
+set_tests_properties(
+  batch_get_into_group_test
+  PROPERTIES
+    TIMEOUT
+    120
+    ENVIRONMENT
+    "MC_STORE_BATCH_GET_INTO_GROUP_BY_TARGET=0;MC_STORE_TRANSFER_TRACE=1;MC_STORE_TRANSFER_TRACE_SLOW_US=0"
+)
+set_tests_properties(
+  batch_get_into_group_enabled_test
+  PROPERTIES
+    TIMEOUT
+    120
+    ENVIRONMENT
+    "MC_STORE_BATCH_GET_INTO_GROUP_BY_TARGET=1;MC_STORE_TRANSFER_TRACE=1;MC_STORE_TRANSFER_TRACE_SLOW_US=0"
+)
 
 add_store_test(transfer_trace_operation_test transfer_trace_operation_test.cpp)
 set_tests_properties(transfer_trace_operation_test PROPERTIES TIMEOUT 60)

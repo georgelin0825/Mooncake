@@ -31,6 +31,7 @@
 
 #include "real_client.h"
 #include "batch_put_trace.h"
+#include "batch_get_into_config.h"
 #include "batch_put_from_config.h"
 #include "http_body_limit.h"
 #include "embedded_master.h"
@@ -7364,7 +7365,8 @@ RealClient::batch_get_into_internal(
     if (!valid_operations.empty()) {
         // Execute batch transfer
         const auto batch_get_results =
-            client_->BatchGet(batch_keys, batch_query_results, batch_slices);
+            client_->BatchGet(batch_keys, batch_query_results, batch_slices,
+                              GetBatchGetIntoConfig().group_by_target);
 
         // Process transfer results
         for (size_t j = 0; j < batch_get_results.size(); ++j) {

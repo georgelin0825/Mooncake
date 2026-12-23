@@ -75,6 +75,56 @@ Soft-pin state is not persisted in snapshots or the HA OpLog; after recovery or
 Standby promotion, restored objects are ordinary cache until a later write
 explicitly enables soft pinning again.
 
+### Optional grouped submission for `RealClient::batch_get_into`
+
+`MC_STORE_BATCH_GET_INTO_GROUP_BY_TARGET` enables grouped memory reads for
+single-buffer `RealClient::batch_get_into`, including the Python binding. It
+has a default of `false`. Set the variable before the first `batch_get_into` call in each client
+process. The value is cached for that process.
+
+Accepted true values are `1`, `true`, `yes`, `on`, and `enable`. Accepted false
+values are `0`, `false`, `no`, `off`, and `disable`. Alphabetic values are
+case-insensitive and surrounding ASCII whitespace is ignored. An invalid or
+empty value logs a warning and keeps grouping disabled.
+
+```sh
+export MC_STORE_BATCH_GET_INTO_GROUP_BY_TARGET=true
+```
+
+The option supplies the existing `group_by_target` argument to `Client::BatchGet`.
+Each key retains its query, replica selection, buffer-capacity, lease, and
+checksum checks. Missing keys and invalid or expired keys retain individual
+errors. Exact-size memory reads are grouped by the selected replica's full
+transfer endpoint after hot-cache redirection. Each group has one submission
+and a shared completion result. Duplicate keys retain their existing local
+fan-out behavior. Oversized destination buffers still receive only the object's
+bytes. An undersized buffer fails for that key before submission.
+
+Disk, DFS, shared-KV and NoF reads retain their existing paths. Other get and
+multi-buffer entry points retain their existing behavior. Worker counts,
+placement, admission, lease durations, protocol and precision are unchanged.
+Groups for different endpoints may be submitted in a different order.
+
+```{warning}
+A failed group submission or transfer fails every key in that group. Other
+keys' validation results remain independent. Grouping can change queue
+occupancy and waiting times for concurrent reads and writes.
+
+Keep destinations valid until the underlying transfers stop accessing them.
+The existing Transfer Engine timeout or status-query failure can return
+`TRANSFER_FAIL` before backend termination is confirmed. That return alone
+does not make destination buffers safe to reuse or release. Shared futures
+preserve the existing completion and timeout behavior.
+
+Local device copies share the group's initial stream-ordering event.
+Applications must satisfy the existing buffer-readiness contract when the group
+starts. Later producer work cannot rely on a subsequent per-key ordering event.
+```
+
+This option is intended for workload evaluation. Submission counts can be
+verified on CPUs, while throughput, device synchronization costs and mixed
+get/put fairness require measurement on the intended hardware.
+
 ### Optional grouped submission for `RealClient::batch_put_from`
 
 `MC_STORE_BATCH_PUT_FROM_GROUP_BY_TARGET` enables the existing grouped-transfer
