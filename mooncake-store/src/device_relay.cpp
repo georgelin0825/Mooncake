@@ -330,6 +330,13 @@ class HipRelayBatchRuntime {
         std::this_thread::sleep_for(delay);
     }
     bool Alive() const { return !hip_relay_process_exiting.load(); }
+    // MC_HIP_MEMCPY_BATCH, as the HIP transport reads it: unset or any value
+    // but empty or "0" keeps hipMemcpyBatchAsync; read once per process.
+    bool UseBatch() const {
+        static const bool use = device_relay_detail::RelayUseBatch(
+            std::getenv("MC_HIP_MEMCPY_BATCH"));
+        return use;
+    }
 };
 
 using HipRelayBatchCopier =

@@ -5,10 +5,17 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <unordered_map>
 #include <vector>
 
 namespace mooncake::store::device_relay_detail {
+
+// MC_HIP_MEMCPY_BATCH as the HIP transport reads it: unset, or any value but
+// empty or "0", keeps hipMemcpyBatchAsync.
+inline bool RelayUseBatch(const char* env) {
+    return env == nullptr || (env[0] != '\0' && std::strcmp(env, "0") != 0);
+}
 
 // Internal to the HIP relay. Runtime supplies HIP calls and the retry wait so
 // CPU tests can exercise ordering and unresolved completion without a device.
@@ -97,6 +104,18 @@ class HipRelayBatchCopier {
             sizes.push_back(piece.length);
         }
         bool ok = true;
+        if (!runtime_.UseBatch()) {
+            // Batching off (MC_HIP_MEMCPY_BATCH=0): one async copy per piece
+            // on the same ordered stream. A refused piece stops further
+            // submissions; what was queued before it is drained, never
+            // resubmitted.
+            for (size_t i = 0; ok && i < pieces.size(); ++i) {
+                ok = Check(runtime_.CopyAsync(dsts[i], srcs[i], sizes[i],
+                                              entry.stream),
+                           "enqueue piece copy", device);
+            }
+            return Drain(entry.stream, device) && ok;
+        }
         for (size_t begin = 0; ok && begin < pieces.size();
              begin += kMaxCopiesPerBatch) {
             const size_t count =
