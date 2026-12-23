@@ -1,5 +1,10 @@
 set(MOONCAKE_STORE_TESTS_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
+add_executable(batch_put_trace_test batch_put_trace_test.cpp)
+target_link_libraries(batch_put_trace_test PRIVATE glog::glog gtest gtest_main
+                                                   pthread)
+add_test(NAME batch_put_trace_test COMMAND batch_put_trace_test)
+
 function(add_store_test name)
   add_executable(${name} ${ARGN})
   target_include_directories(${name} PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})

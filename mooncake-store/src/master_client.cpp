@@ -1,3 +1,4 @@
+#include "batch_put_trace.h"
 #include "master_client.h"
 
 #include <async_simple/coro/FutureAwaiter.h>
@@ -915,10 +916,13 @@ MasterClient::BatchPutStart(
         total_slice_lengths.emplace_back(total_slice_length);
     }
 
-    auto result = invoke_batch_rpc<&MasterRpcContract::BatchPutStart,
-                                   std::vector<Replica::Descriptor>>(
-        keys.size(), client_id_, keys, total_slice_lengths, config,
-        tenant_id_.value());
+    auto result = [&] {
+        batch_put_trace::ScopedPhase phase(batch_put_trace::Phase::kStartRpc);
+        return invoke_batch_rpc<&MasterRpcContract::BatchPutStart,
+                                std::vector<Replica::Descriptor>>(
+            keys.size(), client_id_, keys, total_slice_lengths, config,
+            tenant_id_.value());
+    }();
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }

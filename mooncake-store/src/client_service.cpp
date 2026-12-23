@@ -1,4 +1,5 @@
 #include "client_service.h"
+#include "batch_put_trace.h"
 
 #include <boost/algorithm/string.hpp>
 #include <glog/logging.h>
@@ -4081,10 +4082,35 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
+    using batch_put_trace::Phase;
+    batch_put_trace::Scope trace(batch_put_trace::Api::kClientBatchPut,
+                                 keys.size());
+    batch_put_trace::ScopedPhase client_phase(Phase::kClient, trace.state());
+    batch_put_trace::ScopedPhase prepare_phase(Phase::kPrepare, trace.state());
+    if (auto* record = trace.record()) {
+        record->group_by_target =
+            group_by_target || config.prefer_alloc_in_same_node;
+        record->has_stager = static_cast<bool>(stager);
+        for (const auto& slices : batched_slices) {
+            record->slice_count += slices.size();
+            if (record->api == batch_put_trace::Api::kClientBatchPut) {
+                for (const auto& slice : slices) trace.AddBytes(slice.size);
+            }
+        }
+    }
+    auto returned = [&](std::vector<tl::expected<void, ErrorCode>> results) {
+        trace.ResultsReturned(
+            results,
+            [](const auto& result) {
+                return result ? 0 : static_cast<int>(result.error());
+            },
+            static_cast<int>(ErrorCode::NO_AVAILABLE_HANDLE));
+        return results;
+    };
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        return returned(std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS)));
     }
     ReplicateConfig client_cfg = AttachHostId(config);
     if (protocol_ == "cxl") {
@@ -4094,11 +4120,17 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     ComputeBatchObjectChecksums(ops);
     if (client_cfg.prefer_alloc_in_same_node) {
         if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
-            return std::vector<tl::expected<void, ErrorCode>>(
-                keys.size(), tl::unexpected(*err));
+            return returned(std::vector<tl::expected<void, ErrorCode>>(
+                keys.size(), tl::unexpected(*err)));
         }
     }
-    StartBatchPut(ops, client_cfg);
+    prepare_phase.End();
+    {
+        batch_put_trace::ScopedPhase phase(Phase::kStart, trace.state());
+        StartBatchPut(ops, client_cfg);
+    }
+    batch_put_trace::ScopedPhase pre_submit_phase(Phase::kPreSubmit,
+                                                  trace.state());
     std::vector<size_t> cold_indices;
     for (size_t i = 0; i < ops.size(); ++i) {
         auto& op = ops[i];
@@ -4145,10 +4177,20 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         cold_transfer = std::async(std::launch::async, transfer_cold);
     else
         cold_results = transfer_cold();
+    if (auto* record = trace.record()) record->has_cold = !cold_indices.empty();
+    pre_submit_phase.End();
     auto t0 = std::chrono::steady_clock::now();
-    SubmitTransfers(ops,
-                    group_by_target || client_cfg.prefer_alloc_in_same_node);
-    WaitForTransfers(ops);
+    {
+        batch_put_trace::ScopedPhase phase(Phase::kSubmit, trace.state());
+        SubmitTransfers(
+            ops, group_by_target || client_cfg.prefer_alloc_in_same_node);
+    }
+    {
+        batch_put_trace::ScopedPhase phase(Phase::kWait, trace.state());
+        WaitForTransfers(ops);
+    }
+    batch_put_trace::ScopedPhase post_wait_phase(Phase::kPostWait,
+                                                 trace.state());
     SubmitSharedKvWrites(ops);
     SubmitDfsWrites(ops);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -4167,8 +4209,20 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         op.replicas.clear();
     }
 
-    FinalizeBatchPut(ops);
-    return CollectResults(ops);
+    post_wait_phase.End();
+    {
+        batch_put_trace::ScopedPhase phase(Phase::kFinalize, trace.state());
+        FinalizeBatchPut(ops);
+    }
+    batch_put_trace::ScopedPhase collect_phase(Phase::kCollect, trace.state());
+    if (auto* record = trace.record()) {
+        for (const auto& op : ops) {
+            record->already_exists_count +=
+                !op.result &&
+                op.result.error() == ErrorCode::OBJECT_ALREADY_EXISTS;
+        }
+    }
+    return returned(CollectResults(ops));
 }
 
 // Defined after PutOperation: std::vector<PutOperation> must be instantiated

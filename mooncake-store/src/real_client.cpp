@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "real_client.h"
+#include "batch_put_trace.h"
 #include "http_body_limit.h"
 #include "embedded_master.h"
 #include "environ.h"
@@ -6118,6 +6119,13 @@ std::string RealClient::get_hostname() const { return local_hostname; }
 std::vector<int> RealClient::batch_put_from(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config) {
+    batch_put_trace::Scope trace(batch_put_trace::Api::kRealBatchPutFrom,
+                                 keys.size());
+    if (auto *record = trace.record()) {
+        record->requested_bytes_valid =
+            keys.size() == sizes.size() && keys.size() == buffers.size();
+        for (const auto size : sizes) trace.AddBytes(size);
+    }
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() {
@@ -6141,6 +6149,9 @@ std::vector<int> RealClient::batch_put_from(
         results.push_back(to_py_ret(result));
     }
 
+    trace.ResultsReturned(
+        results, [](int code) { return code; },
+        static_cast<int>(ErrorCode::NO_AVAILABLE_HANDLE));
     return results;
 }
 
