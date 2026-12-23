@@ -1456,7 +1456,14 @@ std::optional<TransferFuture> TransferSubmitter::submitBatch(
                     return refusedTransfer(reason, handle.transport_endpoint_);
             }
         }
-        if (std::adjacent_find(paths.begin(), paths.end(),
+        // A relay operation has its own in-flight round bound. Preserve
+        // per-key read concurrency when target grouping reaches this layer.
+        // LOCAL_MEMCPY and transfer-engine reads can remain grouped.
+        const bool split_relay_reads =
+            op_code == TransferRequest::READ &&
+            std::count(paths.begin(), paths.end(), BatchPath::kDeviceRelay) > 1;
+        if (split_relay_reads ||
+            std::adjacent_find(paths.begin(), paths.end(),
                                std::not_equal_to<>()) != paths.end())
             return submitBatchByPath(replicas, all_slices, paths, op_code,
                                      intent);
@@ -2245,6 +2252,27 @@ TransferFuture TransferSubmitter::refusedTransfer(
 
 namespace {
 
+// Keep a relay read's ordering when its destination ranges overlap. The
+// relay planner serializes those writes within one operation.
+bool ReadDestinationsOverlap(
+    const std::vector<std::vector<Slice>>& all_slices) {
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+    for (const auto& slices : all_slices) {
+        for (const auto& slice : slices) {
+            if (slice.size == 0) continue;
+            const auto begin = reinterpret_cast<uintptr_t>(slice.ptr);
+            if (slice.size > std::numeric_limits<uintptr_t>::max() - begin)
+                return true;
+            ranges.emplace_back(begin, begin + slice.size);
+        }
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        if (ranges[i].first < ranges[i - 1].second) return true;
+    }
+    return false;
+}
+
 // The batches one batch was cut into, completing as one: with the first
 // error any of them reports, once all of them are done. The batch is not
 // atomic: a part that fails does not undo what the others moved.
@@ -2319,26 +2347,36 @@ std::optional<TransferFuture> TransferSubmitter::submitBatchByPath(
             group_slices.push_back(all_slices[i]);
         }
         if (group.empty()) continue;
-        // Each group takes a single path, routed above: it is neither cut
-        // nor routed again.
-        const std::vector<store::DeviceRelayRoute> group_routes(
-            group.size(), path == BatchPath::kDeviceRelay
-                              ? store::DeviceRelayRoute::kRelay
-                              : store::DeviceRelayRoute::kEngine);
-        auto future =
-            submitBatch(group, group_slices, op_code, intent, &group_routes);
-        if (!future) {
-            // Not atomic: the parts submitted already run on, and use the
-            // caller's memory until they are done. They are waited for, so
-            // that nothing still reads or writes the caller's buffers when
-            // the batch fails; what they moved stays moved (a get's buffers
-            // filled, a put's replicas written, in part). The caller sees
-            // the failure: a failed put is revoked as any other, and the
-            // buffers of a failed get hold no defined content.
-            for (auto& part : parts) (void)part.get();
+        auto append_part = [&](const std::vector<Replica::Descriptor>& part,
+                               std::vector<std::vector<Slice>>& part_slices) {
+            // Each part uses its already selected path. Passing the routes
+            // also keeps child submission from recursively splitting it.
+            const std::vector<store::DeviceRelayRoute> part_routes(
+                part.size(), path == BatchPath::kDeviceRelay
+                                 ? store::DeviceRelayRoute::kRelay
+                                 : store::DeviceRelayRoute::kEngine);
+            auto future =
+                submitBatch(part, part_slices, op_code, intent, &part_routes);
+            if (!future) {
+                // Earlier children may still access caller buffers. Drain
+                // them before reporting a partial submission failure.
+                for (auto& submitted : parts) (void)submitted.get();
+                return false;
+            }
+            parts.push_back(std::move(*future));
+            return true;
+        };
+        if (op_code == TransferRequest::READ &&
+            path == BatchPath::kDeviceRelay &&
+            !ReadDestinationsOverlap(group_slices)) {
+            for (size_t i = 0; i < group.size(); ++i) {
+                const std::vector<Replica::Descriptor> part{group[i]};
+                std::vector<std::vector<Slice>> part_slices{group_slices[i]};
+                if (!append_part(part, part_slices)) return std::nullopt;
+            }
+        } else if (!append_part(group, group_slices)) {
             return std::nullopt;
         }
-        parts.push_back(std::move(*future));
     }
     if (parts.empty()) return std::nullopt;
     VLOG(1) << "Batch of " << replicas.size() << " replicas cut into "

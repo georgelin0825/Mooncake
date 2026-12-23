@@ -21,11 +21,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <tuple>
 
 #include <gtest/gtest.h>
+#include <json/json.h>
+
+#include "../src/transfer_trace.h"
 
 #include "config/device_relay_config.h"
 #include "replica.h"
@@ -64,9 +68,12 @@ class GatedStaging final : public DeviceRelayStaging {
             std::unique_lock<std::mutex> lock(mutex_);
             ++arrived_;
             cv_.notify_all();
-            cv_.wait(lock, [this] { return !closed_; });
+            cv_.wait(lock, [this, local] {
+                return !closed_ || (held_copy_out && local != held_copy_out);
+            });
         }
-        return !fail_copies && memory_->copyOut(local, staging, length);
+        return !fail_copies && local != failed_copy_out &&
+               memory_->copyOut(local, staging, length);
     }
     bool isHostMemory(const void* address) const override {
         if (on_host_check) on_host_check();
@@ -113,6 +120,9 @@ class GatedStaging final : public DeviceRelayStaging {
     }
 
     std::atomic<bool> fail_copies{false};
+    // Selected addresses are configured before submitting any work.
+    const void* held_copy_out = nullptr;
+    const void* failed_copy_out = nullptr;
     // [device_address, device_address + device_length) is device memory of
     // device `device_of_buffer`.
     const void* device_address = nullptr;
@@ -1371,6 +1381,325 @@ TEST_F(DeviceRelaySubmitterTest, BatchIsRelayedAsOneOperation) {
     EXPECT_EQ(requester.relay->stats().relayed_ops, 1u);
 }
 
+struct OpenCopyGateOnExit {
+    GatedStaging* staging;
+    ~OpenCopyGateOnExit() { staging->open(); }
+};
+
+// Hold completed network reads at their final requester copies. Two copies
+// must arrive before either is released, using independent per-key budgets.
+TEST_F(DeviceRelaySubmitterTest, GroupedReadUsesIndependentRoundBudgets) {
+    DeviceRelayOptions options;
+    options.max_rounds_in_flight = 1;
+    options.direct = false;
+    options.strict = true;
+    startSubmitter(options);
+    ASSERT_FALSE(HasFatalFailure());
+    TransferMetric metrics;
+    submitter = std::make_unique<TransferSubmitter>(*requester.engine, backend,
+                                                    requester.name, &metrics);
+    submitter->setDeviceRelay(requester.relay);
+    const size_t count = 4;
+    auto data = pattern(count * kSlot, 101);
+    std::memcpy(owner.region, data.data(), data.size());
+    std::vector<char> back(data.size());
+    std::vector<Replica::Descriptor> replicas;
+    std::vector<std::vector<Slice>> slices;
+    for (size_t i = 0; i < count; ++i) {
+        replicas.push_back(replica(i * kSlot, kSlot));
+        // Adjacent nonempty ranges and zero-length pieces remain disjoint.
+        slices.push_back({{back.data(), 0}, {back.data() + i * kSlot, kSlot}});
+    }
+    requester.staging->close();
+    OpenCopyGateOnExit release{requester.staging};
+    auto grouped =
+        submitter->submit_batch(replicas, slices, TransferRequest::READ);
+    ASSERT_TRUE(grouped);
+    auto shared = grouped->share();
+    EXPECT_EQ(grouped->strategy(), TransferStrategy::DEVICE_RELAY);
+    EXPECT_TRUE(requester.staging->waitForCopies(2));
+    EXPECT_FALSE(grouped->isReady());
+    EXPECT_FALSE(shared.isReady());
+    requester.staging->open();
+    EXPECT_EQ(grouped->get(), ErrorCode::OK);
+    EXPECT_EQ(shared.get(), ErrorCode::OK);
+    EXPECT_EQ(back, data);
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.relayed_ops, count);
+    EXPECT_EQ(stats.rounds, count);
+    EXPECT_EQ(stats.peak_rounds_in_flight, 1u);
+    EXPECT_EQ(stats.relayed_bytes, data.size());
+    EXPECT_EQ(stats.fallback_ops, 0u);
+    EXPECT_EQ(metrics.total_read_bytes.value(), data.size());
+    EXPECT_EQ(metrics.total_write_bytes.value(), 0u);
+    submitter.reset();
+}
+
+TEST_F(DeviceRelaySubmitterTest, EmptyReadBatchKeepsEngineBehavior) {
+    startSubmitter();
+    ASSERT_FALSE(HasFatalFailure());
+    std::vector<Replica::Descriptor> replicas;
+    std::vector<std::vector<Slice>> slices;
+    auto empty =
+        submitter->submit_batch(replicas, slices, TransferRequest::READ);
+    ASSERT_TRUE(empty);
+    EXPECT_EQ(empty->strategy(), TransferStrategy::TRANSFER_ENGINE);
+    EXPECT_EQ(empty->get(), ErrorCode::OK);
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 0u);
+}
+
+TEST_F(DeviceRelaySubmitterTest, SplitReadFailureWaitsForOtherChildren) {
+    DeviceRelayOptions options;
+    options.strict = true;
+    options.max_rounds_in_flight = 1;
+    options.direct = false;
+    startSubmitter(options);
+    ASSERT_FALSE(HasFatalFailure());
+    auto data = pattern(2 * kSlot, 102);
+    std::memcpy(owner.region, data.data(), data.size());
+    std::vector<char> back(data.size());
+    std::vector<Replica::Descriptor> replicas{replica(0, kSlot),
+                                              replica(kSlot, kSlot)};
+    std::vector<std::vector<Slice>> slices{{{back.data(), kSlot}},
+                                           {{back.data() + kSlot, kSlot}}};
+    requester.staging->failed_copy_out = back.data();
+    requester.staging->held_copy_out = back.data() + kSlot;
+    requester.staging->close();
+    OpenCopyGateOnExit release{requester.staging};
+    auto grouped =
+        submitter->submit_batch(replicas, slices, TransferRequest::READ);
+    ASSERT_TRUE(grouped);
+    auto shared = grouped->share();
+    EXPECT_TRUE(requester.staging->waitForCopies(2));
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (requester.relay->stats().failed_ops == 0 &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_EQ(requester.relay->stats().failed_ops, 1u);
+    EXPECT_FALSE(grouped->isReady());
+    EXPECT_FALSE(shared.isReady());
+    auto waiter = std::async(std::launch::async, [&] { return shared.get(); });
+    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(100)),
+              std::future_status::timeout);
+    requester.staging->open();
+    const auto result = waiter.get();
+    EXPECT_NE(result, ErrorCode::OK);
+    EXPECT_EQ(grouped->get(), result);
+    EXPECT_EQ(shared.get(), result);
+    EXPECT_EQ(std::memcmp(back.data() + kSlot, data.data() + kSlot, kSlot), 0);
+    EXPECT_EQ(requester.relay->stats().fallback_ops, 0u);
+}
+
+TEST_F(DeviceRelaySubmitterTest, SplitReadSubmissionFailureDrainsChildren) {
+    startSubmitter();
+    ASSERT_FALSE(HasFatalFailure());
+    auto data = pattern(2 * kSlot, 103);
+    std::memcpy(owner.region, data.data(), data.size());
+    std::vector<char> back(data.size()), lost(100);
+    std::vector<Replica::Descriptor> replicas{
+        replica(0, kSlot), replica(kSlot, kSlot),
+        replicaAt("127.0.0.1:1", 4096, lost.size())};
+    std::vector<std::vector<Slice>> slices{{{back.data(), kSlot}},
+                                           {{back.data() + kSlot, kSlot}},
+                                           {{lost.data(), lost.size()}}};
+    requester.staging->close();
+    OpenCopyGateOnExit release{requester.staging};
+    auto waiter = std::async(std::launch::async, [&] {
+        return submitter->submit_batch(replicas, slices, TransferRequest::READ);
+    });
+    EXPECT_TRUE(requester.staging->waitForCopies(2));
+    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(100)),
+              std::future_status::timeout);
+    requester.staging->open();
+    EXPECT_FALSE(waiter.get());
+    EXPECT_EQ(back, data);
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 2u);
+}
+
+TEST_F(DeviceRelaySubmitterTest, SplitReadRoutesEachReplicaOnce) {
+    DeviceRelayOptions options;
+    options.peer_retry = std::chrono::milliseconds(0);
+    startSubmitter(options);
+    ASSERT_FALSE(HasFatalFailure());
+    std::atomic<int> lookups{0};
+    requester.relay->setPeerResolver(
+        [&](const std::string& peer) -> std::optional<DeviceRelay::Peer> {
+            if (peer != owner.name) return std::nullopt;
+            ++lookups;
+            return DeviceRelay::Peer{owner.relay->endpoint(), {}};
+        });
+    auto data = pattern(2 * kSlot, 104);
+    std::memcpy(owner.region, data.data(), data.size());
+    std::vector<char> back(data.size());
+    std::vector<Replica::Descriptor> replicas{replica(0, kSlot),
+                                              replica(kSlot, kSlot)};
+    std::vector<std::vector<Slice>> slices{{{back.data(), kSlot}},
+                                           {{back.data() + kSlot, kSlot}}};
+    auto grouped =
+        submitter->submit_batch(replicas, slices, TransferRequest::READ);
+    ASSERT_TRUE(grouped);
+    ASSERT_EQ(grouped->get(), ErrorCode::OK);
+    EXPECT_EQ(back, data);
+    // One lookup per replica during routing, plus one per relay round.
+    EXPECT_EQ(lookups, 4);
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 2u);
+}
+
+TEST_F(DeviceRelaySubmitterTest, OverlappingReadDestinationsStayGrouped) {
+    DeviceRelayOptions options;
+    options.max_rounds_in_flight = 1;
+    startSubmitter(options);
+    ASSERT_FALSE(HasFatalFailure());
+    auto data = pattern(2 * kSlot, 105);
+    std::memcpy(owner.region, data.data(), data.size());
+    std::vector<char> back(kSlot);
+    std::vector<Replica::Descriptor> replicas{replica(0, kSlot),
+                                              replica(kSlot, kSlot)};
+    std::vector<std::vector<Slice>> slices{{{back.data(), kSlot}},
+                                           {{back.data(), kSlot}}};
+    requester.staging->close();
+    OpenCopyGateOnExit release{requester.staging};
+    auto grouped =
+        submitter->submit_batch(replicas, slices, TransferRequest::READ);
+    ASSERT_TRUE(grouped);
+    EXPECT_TRUE(requester.staging->waitForCopies(1));
+    EXPECT_FALSE(
+        requester.staging->waitForCopies(2, std::chrono::milliseconds(100)));
+    requester.staging->open();
+    ASSERT_EQ(grouped->get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(back.data(), data.data() + kSlot, kSlot), 0);
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 1u);
+}
+
+class TransferTraceSink final : public google::LogSink {
+   public:
+    TransferTraceSink() { google::AddLogSink(this); }
+    ~TransferTraceSink() override { google::RemoveLogSink(this); }
+    void send(google::LogSeverity, const char*, const char*, int,
+              const std::tm*, const char* message, size_t length) override {
+        const std::string text(message, length);
+        const auto at = text.find("[STORE-TRANSFER-TRACE] ");
+        if (at == std::string::npos) return;
+        const auto json = text.substr(at + 23);
+        Json::Value record;
+        Json::CharReaderBuilder builder;
+        std::string errors;
+        const std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+        if (!reader->parse(json.data(), json.data() + json.size(), &record,
+                           &errors))
+            return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        records_.push_back(std::move(record));
+        cv_.notify_all();
+    }
+    bool waitForRecords(size_t count) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::seconds(10),
+                            [&] { return records_.size() >= count; });
+    }
+    std::vector<Json::Value> records() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return records_;
+    }
+
+   private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<Json::Value> records_;
+};
+
+TEST_F(DeviceRelaySubmitterTest, SplitReadTracesParentAndChildrenOnce) {
+    if (!transfer_trace::GetConfig().enabled ||
+        transfer_trace::GetConfig().slow_ns != 0)
+        GTEST_SKIP() << "Requires MC_STORE_TRANSFER_TRACE=1 and "
+                        "MC_STORE_TRANSFER_TRACE_SLOW_US=0";
+    startSubmitter();
+    ASSERT_FALSE(HasFatalFailure());
+    TransferTraceSink sink;
+    auto data = pattern(2 * kSlot, 106);
+    std::memcpy(owner.region, data.data(), data.size());
+    std::vector<char> back(data.size());
+    std::vector<Replica::Descriptor> replicas{replica(0, kSlot),
+                                              replica(kSlot, kSlot)};
+    std::vector<std::vector<Slice>> slices{{{back.data(), kSlot}},
+                                           {{back.data() + kSlot, kSlot}}};
+    auto grouped =
+        submitter->submit_batch(replicas, slices, TransferRequest::READ);
+    ASSERT_TRUE(grouped);
+    auto shared = grouped->share();
+    ASSERT_EQ(grouped->get(), ErrorCode::OK);
+    ASSERT_EQ(shared.get(), ErrorCode::OK);
+    EXPECT_TRUE(shared.isReady());
+    // Publication wakes consumers before the worker emits its diagnostic.
+    ASSERT_TRUE(sink.waitForRecords(3));
+    EXPECT_EQ(shared.get(), ErrorCode::OK);
+    const auto records = sink.records();
+    ASSERT_EQ(records.size(), 3u);
+    uint64_t parent = 0, child_bytes = 0;
+    for (const auto& record : records) {
+        EXPECT_EQ(record["op"].asString(), "READ");
+        EXPECT_EQ(record["event"].asString(), "result_published");
+        EXPECT_EQ(record["error_code"].asInt(), 0);
+        if (record["path"].asString() == "SPLIT") {
+            EXPECT_EQ(record["bytes"].asUInt64(), data.size());
+            EXPECT_EQ(record["parent_task_id"].asUInt64(), 0u);
+            parent = record["task_id"].asUInt64();
+        }
+    }
+    ASSERT_NE(parent, 0u);
+    for (const auto& record : records) {
+        if (record["task_id"].asUInt64() == parent) continue;
+        EXPECT_EQ(record["path"].asString(), "DEVICE_RELAY");
+        EXPECT_EQ(record["parent_task_id"].asUInt64(), parent);
+        child_bytes += record["bytes"].asUInt64();
+    }
+    EXPECT_EQ(child_bytes, data.size());
+}
+
+TEST_F(DeviceRelaySubmitterTest, ReadBatchesOnLocalAndEnginePathsStayGrouped) {
+    if (!transfer_trace::GetConfig().enabled ||
+        transfer_trace::GetConfig().slow_ns != 0)
+        GTEST_SKIP() << "Requires MC_STORE_TRANSFER_TRACE=1 and "
+                        "MC_STORE_TRANSFER_TRACE_SLOW_US=0";
+    startSubmitter();
+    ASSERT_FALSE(HasFatalFailure());
+    auto data = pattern(2 * kSlot, 107);
+    std::memcpy(owner.region, data.data(), data.size());
+    std::memcpy(requester.region, data.data(), data.size());
+    std::vector<char> back(data.size());
+    std::vector<std::vector<Slice>> slices{{{back.data(), kSlot}},
+                                           {{back.data() + kSlot, kSlot}}};
+    requester.relay->setPeerResolver(
+        [](const std::string&) -> std::optional<DeviceRelay::Peer> {
+            return std::nullopt;
+        });
+    TransferTraceSink sink;
+    for (const bool local : {true, false}) {
+        std::fill(back.begin(), back.end(), 0);
+        std::vector<Replica::Descriptor> replicas;
+        for (size_t i = 0; i < 2; ++i)
+            replicas.push_back(local ? ownReplica(i * kSlot, kSlot)
+                                     : replica(i * kSlot, kSlot));
+        auto grouped =
+            submitter->submit_batch(replicas, slices, TransferRequest::READ);
+        ASSERT_TRUE(grouped);
+        EXPECT_EQ(grouped->strategy(), local
+                                           ? TransferStrategy::LOCAL_MEMCPY
+                                           : TransferStrategy::TRANSFER_ENGINE);
+        ASSERT_EQ(grouped->get(), ErrorCode::OK);
+        EXPECT_EQ(back, data);
+    }
+    ASSERT_TRUE(sink.waitForRecords(2));
+    const auto records = sink.records();
+    ASSERT_EQ(records.size(), 2u);
+    EXPECT_EQ(records[0]["path"].asString(), "LOCAL_MEMCPY");
+    EXPECT_EQ(records[1]["path"].asString(), "TRANSFER_ENGINE");
+    for (const auto& record : records)
+        EXPECT_EQ(record["parent_task_id"].asUInt64(), 0u);
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 0u);
+}
+
 TEST_F(DeviceRelaySubmitterTest, RejectedTransferFinishesOnTheEngine) {
     startSubmitter();
     // Registered with the engine, yet not a region the relay serves.
@@ -1450,7 +1779,8 @@ TEST_P(DeviceRelayStoppedSubmitterTest, StopAfterRoutingRespectsStrictMode) {
     if (strict) {
         EXPECT_TRUE(std::all_of(destination, destination + data.size(),
                                 [](char byte) { return byte == 0; }));
-        EXPECT_EQ(requester.relay->stats().refused.relay_stopped, 1u);
+        EXPECT_EQ(requester.relay->stats().refused.relay_stopped,
+                  batch && opcode == TransferRequest::READ ? 2u : 1u);
     } else {
         EXPECT_EQ(std::memcmp(destination, expected.data(), data.size()), 0);
     }
