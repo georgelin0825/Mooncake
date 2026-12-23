@@ -58,6 +58,14 @@ class HipRelayBatchCopier {
         return CopyImpl(device, pieces, true);
     }
 
+    // Only staged owner one-hop requests establish both sides ready.
+    // Direct caller buffers retain the existing producer ordering.
+    template <class Piece>
+    bool CopyOwnerOneHop(int32_t device, const std::vector<Piece>& pieces,
+                         bool buffers_ready_opt_in, bool direct) {
+        return CopyImpl(device, pieces, buffers_ready_opt_in && !direct);
+    }
+
    private:
     template <class Piece>
     bool CopyImpl(int32_t device, const std::vector<Piece>& pieces,

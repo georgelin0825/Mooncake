@@ -173,6 +173,11 @@ struct DeviceRelayOptions {
     // transport maps the requester's slot; otherwise the request goes through
     // a slot here as before.
     bool one_hop = true;
+    // Opt-in for non-direct owner one-hop copies only. The staged protocol
+    // makes the source ready and keeps the destination free of prior access.
+    // Both buffers and mappings remain held until the copy completes. Store
+    // object publication and read-lease requirements still apply.
+    bool owner_one_hop_buffers_ready = false;
     std::chrono::milliseconds rpc_timeout{60000};
     // How long a peer that failed, or has no relay, is left alone, and how
     // long what is known about a peer is trusted.

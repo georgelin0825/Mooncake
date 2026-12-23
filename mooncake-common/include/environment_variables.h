@@ -311,6 +311,7 @@ struct DeviceRelayEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_DEVICE_RELAY_PEERS);
     // Serve a request in one hop when the requester's slot maps here.
     MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_ONE_HOP);
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_OWNER_ONE_HOP_BUFFERS_READY);
 };
 
 struct DeviceSegmentEnvironmentVariables {

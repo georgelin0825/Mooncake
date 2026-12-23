@@ -2381,6 +2381,8 @@ constexpr const char* kRelayVariables[] = {
     "MC_STORE_DEVICE_RELAY_SAME_HOST",
     "MC_STORE_DEVICE_RELAY_MIN_BYTES",
     "MC_STORE_DEVICE_RELAY_DEVICE_SOURCE",
+    "MC_STORE_DEVICE_RELAY_ONE_HOP",
+    "MC_STORE_DEVICE_RELAY_OWNER_ONE_HOP_BUFFERS_READY",
     "MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT",
     "MC_STORE_DEVICE_RELAY_DIRECT",
     "MC_STORE_DEVICE_RELAY_STRICT",
@@ -2507,6 +2509,24 @@ TEST(DeviceRelayConfigTest, ReadsDirect) {
     EXPECT_TRUE(DeviceRelayConfig::FromEnvironment().direct);
     setenv("MC_STORE_DEVICE_RELAY_DIRECT", "0", 1);
     EXPECT_FALSE(DeviceRelayConfig::FromEnvironment().direct);
+    for (const char* name : kRelayVariables) unsetenv(name);
+}
+
+TEST(DeviceRelayConfigTest, OwnerOneHopBuffersReadyIsOptIn) {
+    for (const char* name : kRelayVariables) unsetenv(name);
+    EXPECT_FALSE(DeviceRelayConfig{}.owner_one_hop_buffers_ready);
+    EXPECT_FALSE(DeviceRelayOptions{}.owner_one_hop_buffers_ready);
+    setenv("MC_STORE_DEVICE_RELAY_SIZE_MB", "64", 1);
+    EXPECT_FALSE(
+        DeviceRelayConfig::FromEnvironment().owner_one_hop_buffers_ready);
+    setenv("MC_STORE_DEVICE_RELAY_OWNER_ONE_HOP_BUFFERS_READY", "1", 1);
+    auto config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_TRUE(config.owner_one_hop_buffers_ready);
+    EXPECT_TRUE(config.one_hop);
+    EXPECT_FALSE(config.direct);
+    setenv("MC_STORE_DEVICE_RELAY_OWNER_ONE_HOP_BUFFERS_READY", "0", 1);
+    EXPECT_FALSE(
+        DeviceRelayConfig::FromEnvironment().owner_one_hop_buffers_ready);
     for (const char* name : kRelayVariables) unsetenv(name);
 }
 

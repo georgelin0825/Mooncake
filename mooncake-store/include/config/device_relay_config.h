@@ -45,6 +45,9 @@ struct DeviceRelayConfig {
     std::unordered_map<std::string, std::string> peers;
     // Serve a request in one hop when the requester's slot is mapped here.
     bool one_hop = true;
+    // Opt-in for staged owner one-hop copies whose source is ready and whose
+    // destination has no prior access in flight. Direct requests are excluded.
+    bool owner_one_hop_buffers_ready = false;
 
     static DeviceRelayConfig FromEnvironment();
 };

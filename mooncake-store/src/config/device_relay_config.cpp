@@ -99,6 +99,8 @@ DeviceRelayConfig DeviceRelayConfig::FromEnvironment() {
         Environ::ReadOr(Variables::MC_STORE_DEVICE_RELAY_DEVICE_SOURCE, true);
     config.one_hop =
         Environ::ReadOr(Variables::MC_STORE_DEVICE_RELAY_ONE_HOP, true);
+    config.owner_one_hop_buffers_ready = Environ::ReadOr(
+        Variables::MC_STORE_DEVICE_RELAY_OWNER_ONE_HOP_BUFFERS_READY, false);
     constexpr uint64_t kMaxRoundsInFlight = 64;
     const uint64_t rounds =
         Environ::ReadOr(Variables::MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT,

@@ -408,6 +408,14 @@ class HipRelayStaging final : public DeviceRelayStaging {
         return ThreadRelayBatchCopier().CopyInFromReadySource(device_id_,
                                                               pieces);
     }
+
+    // The owner retains region, slot and mapping guards through completion.
+    // Requester copies and direct requests keep their existing ordering.
+    bool copyOwnerOneHop(const std::vector<CopyPiece>& pieces,
+                         bool buffers_ready_opt_in, bool direct) {
+        return ThreadRelayBatchCopier().CopyOwnerOneHop(
+            device_id_, pieces, buffers_ready_opt_in, direct);
+    }
 #endif
 
    private:
@@ -1080,8 +1088,13 @@ class DeviceRelay::Impl {
         }
         relay_phase_trace::Timer timer(trace.enabled ? &trace.one_hop_copy_ns
                                                      : nullptr);
-        if (!staging.copyBatch(batch))
-            return tl::unexpected(ErrorCode::TRANSFER_FAIL);
+        auto* hip_staging = dynamic_cast<HipRelayStaging*>(&staging);
+        const bool copied =
+            hip_staging ? hip_staging->copyOwnerOneHop(
+                              batch, options_.owner_one_hop_buffers_ready,
+                              request.direct)
+                        : staging.copyBatch(batch);
+        if (!copied) return tl::unexpected(ErrorCode::TRANSFER_FAIL);
         return std::optional<uint64_t>{bytes};
 #else
         (void)segment;
