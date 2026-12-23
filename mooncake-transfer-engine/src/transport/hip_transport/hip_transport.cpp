@@ -1552,6 +1552,7 @@ int HipTransport::mapBuffer(uint64_t target_id, const BufferDesc& entry,
         auto it = remap_entries_.find(key);
         if (it != remap_entries_.end() && it->second &&
             it->second->shm_name == entry.shm_name &&
+            (!fabric_per_device_ || it->second->length == entry.length) &&
             it->second->hasAccess(local_device)) {
             mapping = it->second;
             return 0;
