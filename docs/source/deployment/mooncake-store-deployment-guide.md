@@ -1675,6 +1675,10 @@ The owner buffers-ready option relies on the staged relay protocol. A WRITE comp
 
 A value of these variables that cannot be read leaves the relay off; `MC_STORE_DEVICE_RELAY_STRICT` still holds then.
 
+Optional HIP copy timing uses `MC_RELAY_COPY_TRACE_MS`. Set it to a nonnegative integer to log copies whose total host duration reaches that many milliseconds. The process reads this setting once. An unset, empty, invalid, or out-of-range value leaves tracing disabled and preserves normal copy behavior. Disabled tracing reads no clock and keeps the HIP call sequence unchanged, while request scopes still save and restore thread-local context. Enabled tracing measures every copy, with the threshold controlling log output.
+
+Copy records contain the requester and sequence, device, effective batch and producer-ordering flags, pieces, bytes, and begin/end times from `steady_clock`. The phase durations cover device selection, stream/event creation, event submission, copy submission, and completion waiting. Copy submission maximum is the host duration of one HIP API call. These measurements retain the existing synchronization and resource lifetimes. They should be correlated with host memory events and the owner/requester traces when investigating queue eviction or transfer delays.
+
 Notes:
 
 - Only host-memory segments are served. Transfers whose local buffers are device memory are relayed too unless `MC_STORE_DEVICE_RELAY_DEVICE_SOURCE=0`. Device segments keep their direct device-to-device path.
