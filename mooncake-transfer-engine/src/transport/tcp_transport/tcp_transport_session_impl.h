@@ -90,9 +90,102 @@ static aclError copyTcpAscendMemory(void* dst, const void* src, size_t size,
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA) || defined(MOONCAKE_TCP_ASCEND)
+#ifdef USE_HIP
+// Lifetime follows the process runtime. Late teardown retains resources after
+// the exit marker instead of calling HIP after its runtime has been unloaded.
+static std::atomic<bool>& hipTcpRuntimeAlive() {
+    static auto* alive = new std::atomic<bool>(true);
+    return *alive;
+}
+class HipTcpStagingRuntime final : public tcp_detail::StagingCopyRuntime {
+   public:
+    bool check(hipError_t status, const char* operation) {
+        if (status == hipSuccess) return true;
+        LOG(ERROR) << "TCP HIP staging " << operation
+                   << " failed: " << hipGetErrorString(status);
+        (void)hipGetLastError();
+        return false;
+    }
+    bool SelectDevice(int device) override {
+        if (!check(hipSetDevice(device), "select device")) return false;
+        // Register after HIP has initialized its own process teardown. Exit
+        // hooks run in reverse order, so this marker runs before HIP unloads.
+        std::call_once(exit_marker_once_, [] {
+            std::atexit([] { hipTcpRuntimeAlive().store(false); });
+        });
+        return true;
+    }
+    void* AllocatePinned(size_t bytes) override {
+        void* ptr = nullptr;
+        if (!check(hipHostMalloc(&ptr, bytes, hipHostMallocPortable),
+                   "allocate pinned memory"))
+            return nullptr;
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+        recordStagingBufferAllocationForTest();
+#endif
+        return ptr;
+    }
+    void FreePinned(void* ptr) override {
+        check(hipHostFree(ptr), "free pinned memory");
+    }
+    void* CreateNonBlockingStream() override {
+        hipStream_t stream = nullptr;
+        if (!check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking),
+                   "create copy stream"))
+            return nullptr;
+        return stream;
+    }
+    void* CreateUntimedEvent() override {
+        hipEvent_t event = nullptr;
+        if (!check(hipEventCreateWithFlags(&event, hipEventDisableTiming),
+                   "create ordering event"))
+            return nullptr;
+        return event;
+    }
+    bool RecordNullStreamEvent(void* event) override {
+        return check(hipEventRecord(static_cast<hipEvent_t>(event), nullptr),
+                     "record null stream event");
+    }
+    bool WaitEvent(void* stream, void* event) override {
+        return check(hipStreamWaitEvent(static_cast<hipStream_t>(stream),
+                                        static_cast<hipEvent_t>(event), 0),
+                     "wait for null stream event");
+    }
+    bool CopyAsync(void* dst, const void* src, size_t bytes,
+                   void* stream) override {
+        return check(hipMemcpyAsync(dst, src, bytes, hipMemcpyDefault,
+                                    static_cast<hipStream_t>(stream)),
+                     "enqueue copy");
+    }
+    bool Synchronize(void* stream) override {
+        return check(hipStreamSynchronize(static_cast<hipStream_t>(stream)),
+                     "drain copy stream");
+    }
+    void DestroyEvent(void* event) override {
+        check(hipEventDestroy(static_cast<hipEvent_t>(event)),
+              "destroy ordering event");
+    }
+    void DestroyStream(void* stream) override {
+        check(hipStreamDestroy(static_cast<hipStream_t>(stream)),
+              "destroy copy stream");
+    }
+    bool Alive() const override { return hipTcpRuntimeAlive().load(); }
+
+   private:
+    std::once_flag exit_marker_once_;
+};
+static HipTcpStagingRuntime& hipTcpStagingRuntime() {
+    static auto* runtime = new HipTcpStagingRuntime;
+    return *runtime;
+}
+#endif
+
 class TcpStagingBuffer {
    public:
-    char* ensure(size_t size) {
+    char* ensure(size_t size, int device = -1) {
+#ifdef USE_HIP
+        return copy_.Ensure(size, device);
+#else
         if (buffer_.size() < size) {
             buffer_.resize(size);
 #ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
@@ -100,10 +193,20 @@ class TcpStagingBuffer {
 #endif
         }
         return buffer_.data();
+#endif
     }
-
+#ifdef USE_HIP
+    tcp_detail::StagingCopyResult copy(void* dst, const void* src, size_t bytes,
+                                       int device) {
+        return copy_.Copy(dst, src, bytes, device);
+    }
+#endif
    private:
+#ifdef USE_HIP
+    tcp_detail::StagingCopy copy_{hipTcpStagingRuntime()};
+#else
     std::vector<char> buffer_;
+#endif
 };
 #endif
 
@@ -196,14 +299,36 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
 #endif
 
     void start() {
+        if (device_copy_quarantined_) return;
         total_transferred_bytes_ = 0;
         readHeader();
     }
+
+    bool device_copy_quarantined_ = false;
+    std::shared_ptr<ServerSession> device_copy_keepalive_;
+    bool deviceCopyQuarantined() const { return device_copy_quarantined_; }
+    void quarantineDeviceCopy() {
+        device_copy_quarantined_ = true;
+        device_copy_keepalive_ = shared_from_this();
+        LOG(ERROR) << "TCP HIP copy completion unconfirmed; retaining session "
+                      "and buffers";
+    }
+#ifdef USE_HIP
+    bool copyHip(void* dst, const void* src, size_t size) {
+        const auto result = staging_buffer_.copy(dst, src, size, cuda_device_);
+        if (result == tcp_detail::StagingCopyResult::Completed) return true;
+        if (result == tcp_detail::StagingCopyResult::Unsettled) {
+            quarantineDeviceCopy();
+        }
+        return false;
+    }
+#endif
 
    private:
     // Send an 8-byte status frame, then run `next` (or end the session —
     // closing the connection — when `next` is empty or the send fails).
     void sendStatus(uint64_t status, std::function<void()> next) {
+        if (device_copy_quarantined_) return;
         status_frame_ = htole64(status);
         auto self(shared_from_this());
         asio::async_write(*socket_,
@@ -217,6 +342,7 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     }
 
     void readHeader() {
+        if (device_copy_quarantined_) return;
         auto self(shared_from_this());
         asio::async_read(
             *socket_, asio::buffer(&header_, sizeof(SessionHeader)),
@@ -268,6 +394,7 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     }
 
     void writeBody() {
+        if (device_copy_quarantined_) return;
         auto self(shared_from_this());
         uint64_t size = le64toh(header_.size);
         char* addr = local_buffer_;
@@ -286,7 +413,15 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
         if (cuda_device_ >= 0) {
-            dram_buffer = staging_buffer_.ensure(buffer_size);
+            dram_buffer = staging_buffer_.ensure(buffer_size, cuda_device_);
+#ifdef USE_HIP
+            if (!dram_buffer) {
+                return;
+            }
+            if (!copyHip(dram_buffer, addr + total_transferred_bytes_,
+                         buffer_size))
+                return;
+#else
             cudaSetDevice(cuda_device_);
 #ifdef USE_MACA
             cudaError_t cuda_status = copyTcpCudaMemory(
@@ -302,6 +437,7 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
                            << "Error: " << cudaGetErrorString(cuda_status);
                 return;  // Connection will be closed
             }
+#endif
         }
 #endif
 
@@ -337,6 +473,7 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     }
 
     void readBody() {
+        if (device_copy_quarantined_) return;
         auto self(shared_from_this());
         uint64_t size = le64toh(header_.size);
         char* addr = local_buffer_;
@@ -362,7 +499,10 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
         if (cuda_device_ >= 0) {
-            dram_buffer = staging_buffer_.ensure(buffer_size);
+            dram_buffer = staging_buffer_.ensure(buffer_size, cuda_device_);
+            if (!dram_buffer) {
+                return;
+            }
         }
 #endif
 
@@ -394,6 +534,11 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
                 if (cuda_device_ >= 0) {
+#ifdef USE_HIP
+                    if (!copyHip(addr + total_transferred_bytes_, dram_buffer,
+                                 transferred_bytes))
+                        return;
+#else
                     cudaSetDevice(cuda_device_);
 #ifdef USE_MACA
                     cudaError_t cuda_status =
@@ -411,6 +556,7 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
                             << "Error: " << cudaGetErrorString(cuda_status);
                         return;  // Connection will be closed
                     }
+#endif
                 }
 #endif
 #ifdef MOONCAKE_TCP_ASCEND
@@ -540,12 +686,45 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         socket_->close(close_ec);
     }
 
+    bool device_copy_quarantined_ = false;
+    std::shared_ptr<ClientSession> device_copy_keepalive_;
+    std::shared_ptr<void> device_copy_lane_keepalive_;
+    bool retainDeviceCopyOwner(std::shared_ptr<void> owner) {
+        if (!device_copy_quarantined_) return false;
+        device_copy_lane_keepalive_ = std::move(owner);
+        return true;
+    }
+    bool deviceCopyQuarantined() const { return device_copy_quarantined_; }
+    void quarantineDeviceCopy() {
+        device_copy_quarantined_ = true;
+        device_copy_keepalive_ = shared_from_this();
+        cancelStatusDeadline();
+        cancelProgressDeadline();
+        LOG(ERROR) << "TCP HIP copy completion unconfirmed; retaining session "
+                      "and buffers";
+    }
+#ifdef USE_HIP
+    bool copyHip(void* dst, const void* src, size_t size, bool write) {
+        const auto result = staging_buffer_.copy(dst, src, size, cuda_device_);
+        if (result == tcp_detail::StagingCopyResult::Completed) return true;
+        if (result == tcp_detail::StagingCopyResult::Unsettled) {
+            quarantineDeviceCopy();
+        } else if (write) {
+            abortWrite();
+        } else {
+            finalize(TransferStatusEnum::FAILED, false);
+        }
+        return false;
+    }
+#endif
+
    private:
     // The status-frame deadline is separate from the sliding progress
     // deadline below. Its expiry closes the socket, but a status completion
     // already ready in the executor queue retains its original result; the
     // status handler still owns the terminal path.
     void armStatusDeadline() {
+        if (device_copy_quarantined_) return;
         auto self(shared_from_this());
         status_deadline_disarmed_ = false;
         status_timer_.emplace(socket_->get_executor());
@@ -555,7 +734,8 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
             // The disarmed flag also covers an expiry that was already
             // queued when cancel() ran (cancel cannot revoke those, and by
             // then the socket may have been re-pooled).
-            if (ec == asio::error::operation_aborted ||
+            if (device_copy_quarantined_ ||
+                ec == asio::error::operation_aborted ||
                 status_deadline_disarmed_) {
                 return;
             }
@@ -581,6 +761,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     }
 
     void refreshProgressDeadline() {
+        if (device_copy_quarantined_) return;
         if (terminal_reported_ || progress_timeout_committed_) return;
         auto self(shared_from_this());
         progress_deadline_disarmed_ = false;
@@ -598,7 +779,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 
     void handleProgressDeadline(uint64_t progress_epoch,
                                 const asio::error_code& ec) {
-        if (ec == asio::error::operation_aborted ||
+        if (device_copy_quarantined_ || ec == asio::error::operation_aborted ||
             progress_deadline_disarmed_ || terminal_reported_ ||
             progress_epoch != progress_epoch_) {
 #ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
@@ -629,6 +810,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     }
 
     bool acceptProgress() {
+        if (device_copy_quarantined_) return false;
         if (progress_timeout_committed_) return false;
         refreshProgressDeadline();
         return !progress_timeout_committed_;
@@ -663,6 +845,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     // its buffer before entering its completion handler. The lane posts any
     // follow-up pump, so a clean socket cannot be reused inline here.
     void finalize(TransferStatusEnum status, bool clean) {
+        if (device_copy_quarantined_) return;
         if (terminal_reported_) return;
         terminal_reported_ = true;
         cancelStatusDeadline();
@@ -678,6 +861,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     // current source buffer, its completion handler is responsible for
     // finalizing after the buffer is quiescent.
     void abortWrite() {
+        if (device_copy_quarantined_) return;
         write_abort_requested_ = true;
         if (socket_ && socket_->is_open()) {
             asio::error_code ec;
@@ -687,6 +871,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     }
 
     void writeHeader() {
+        if (device_copy_quarantined_) return;
         auto self(shared_from_this());
         asio::async_write(
             *socket_, asio::buffer(&header_, sizeof(SessionHeader)),
@@ -726,6 +911,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 
     // v2 READ: the server prefixes the data with a status frame.
     void readReadStatus() {
+        if (device_copy_quarantined_) return;
         auto self(shared_from_this());
         armStatusDeadline();
         asio::async_read(
@@ -770,6 +956,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     // rejection or a legacy peer's payload — both close the socket immediately
     // and publish failure only after the outstanding body write is quiescent.
     void readWriteAck() {
+        if (device_copy_quarantined_) return;
         auto self(shared_from_this());
         asio::async_read(
             *socket_, asio::buffer(&status_frame_, sizeof(status_frame_)),
@@ -827,6 +1014,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     }
 
     void readBody() {
+        if (device_copy_quarantined_) return;
         auto self(shared_from_this());
         uint64_t size = le64toh(header_.size);
         char* addr = local_buffer_;
@@ -844,7 +1032,11 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
         if (cuda_device_ >= 0) {
-            dram_buffer = staging_buffer_.ensure(buffer_size);
+            dram_buffer = staging_buffer_.ensure(buffer_size, cuda_device_);
+            if (!dram_buffer) {
+                finalize(TransferStatusEnum::FAILED, false);
+                return;
+            }
         }
 #endif
 
@@ -886,6 +1078,11 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
                 if (cuda_device_ >= 0) {
+#ifdef USE_HIP
+                    if (!copyHip(addr + total_transferred_bytes_, dram_buffer,
+                                 transferred_bytes, false))
+                        return;
+#else
                     cudaSetDevice(cuda_device_);
 #ifdef USE_MACA
                     cudaError_t cuda_status =
@@ -904,6 +1101,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
                         finalize(TransferStatusEnum::FAILED, false);
                         return;
                     }
+#endif
                 }
 #endif
 #ifdef MOONCAKE_TCP_ASCEND
@@ -925,6 +1123,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     }
 
     void writeBody() {
+        if (device_copy_quarantined_) return;
         auto self(shared_from_this());
         uint64_t size = le64toh(header_.size);
         char* addr = local_buffer_;
@@ -963,7 +1162,16 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
         if (cuda_device_ >= 0) {
-            dram_buffer = staging_buffer_.ensure(buffer_size);
+            dram_buffer = staging_buffer_.ensure(buffer_size, cuda_device_);
+#ifdef USE_HIP
+            if (!dram_buffer) {
+                abortWrite();
+                return;
+            }
+            if (!copyHip(dram_buffer, addr + total_transferred_bytes_,
+                         buffer_size, true))
+                return;
+#else
             cudaSetDevice(cuda_device_);
 #ifdef USE_MACA
             cudaError_t cuda_status = copyTcpCudaMemory(
@@ -980,6 +1188,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
                 abortWrite();
                 return;
             }
+#endif
         }
 #endif
 

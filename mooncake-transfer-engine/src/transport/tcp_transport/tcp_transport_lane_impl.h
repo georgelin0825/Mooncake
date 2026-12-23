@@ -1599,6 +1599,13 @@ void TcpTransport::shutdownConnectionLanes() {
             if (group->admission_timer)
                 admission_timers.push_back(std::move(group->admission_timer));
             for (const auto& lane : group->lanes) {
+                if (lane->session &&
+                    lane->session->retainDeviceCopyOwner(group)) {
+                    // Joining the CPU I/O thread does not drain an unsettled
+                    // GPU copy. Keep its work and Slice busy, including after
+                    // shutdown. No callback may run after the join above.
+                    continue;
+                }
                 if (lane->current) {
                     deferred.emplace_back(std::move(*lane->current));
                     lane->current.reset();

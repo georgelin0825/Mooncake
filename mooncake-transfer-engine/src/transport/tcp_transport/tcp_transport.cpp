@@ -46,6 +46,7 @@
 #include "transport/transport.h"
 
 #include "cuda_alike.h"
+#include "transport/tcp_transport/tcp_staging_copy.h"
 
 #if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || \
     defined(USE_ASCEND_HETEROGENEOUS) || defined(USE_UBSHMEM)

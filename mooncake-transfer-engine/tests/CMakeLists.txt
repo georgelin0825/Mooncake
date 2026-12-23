@@ -345,6 +345,17 @@ if(USE_NVMEOF)
 endif()
 
 if(USE_TCP)
+  # Fake device runtime. This target neither links nor calls a GPU runtime.
+  add_executable(tcp_staging_copy_test ${WORKSPACE}/tcp_staging_copy_test.cpp)
+  target_include_directories(tcp_staging_copy_test
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  add_test(NAME tcp_staging_copy_test COMMAND tcp_staging_copy_test)
+  add_executable(tcp_session_quarantine_test
+                 ${WORKSPACE}/tcp_session_quarantine_test.cpp)
+  target_link_libraries(tcp_session_quarantine_test PRIVATE
+                       asio_shared glog::glog yalantinglibs::yalantinglibs)
+  add_test(NAME tcp_session_quarantine_test COMMAND tcp_session_quarantine_test)
+
   add_executable(tcp_transport_test ${WORKSPACE}/tcp_transport_test.cpp)
   target_link_libraries(tcp_transport_test PUBLIC transfer_engine gtest
                                                   gtest_main)
