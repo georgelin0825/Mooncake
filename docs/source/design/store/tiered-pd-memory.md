@@ -44,6 +44,13 @@ for the tested build, configuration, measurements, contribution history, and
 remaining validation scope. These measurements do not establish the HBM
 fabric limit or full-capacity model performance.
 
+A subsequent default-off NoCU experiment measured 1978.8 GB/s of combined
+remote-HBM GET and PUT traffic across two P requesters, compared with
+202.4 and 198.4 GB/s in disabled runs before and after it. See
+[HIP NoCU validation for remote HBM](hip-d2d-nocu-validation.md) for the
+60-second result, independent content checks, profiling overhead, and the
+remaining same-GPU, full-capacity, and model-inference scope.
+
 ## Pieces
 
 ### Strict ordered placement (master)
