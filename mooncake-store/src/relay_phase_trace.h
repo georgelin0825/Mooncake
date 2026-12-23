@@ -1,6 +1,7 @@
 #pragma once
 
 #include "transfer_trace.h"
+#include "relay_trace_sample.h"
 
 namespace mooncake::relay_phase_trace {
 
@@ -220,6 +221,9 @@ inline void Emit(const Requester& r) noexcept {
 
 struct Owner {
     bool enabled = false;
+    uint64_t sample_period = 0;
+    uint64_t sample_key = 0;
+    bool sampled = false;
     uint64_t begin_ns = 0;
     uint64_t end_ns = 0;
     uint64_t queue_wait_ns = 0;
@@ -239,6 +243,26 @@ struct Owner {
     bool one_hop = false;
     int32_t device = -1;
 };
+
+inline std::string FormatIdentity(const std::string& requester,
+                                  const std::string& segment_name,
+                                  const std::string& endpoint,
+                                  const std::string& owner_name,
+                                  uint64_t pid) {
+    std::ostringstream out;
+    out << "[STORE-RELAY-IDENTITY] {\"schema_version\":1,\"pid\":" << pid
+        << ",\"requester\":";
+    transfer_trace::Quoted(out, requester);
+    out << ",\"segment_name\":";
+    transfer_trace::Quoted(out, segment_name);
+    out << ",\"advertised_endpoint\":";
+    transfer_trace::Quoted(out, endpoint);
+    out << ",\"owner_name\":";
+    transfer_trace::Quoted(out, owner_name);
+    out << '}';
+    return out.str();
+}
+
 inline std::string Format(const Owner& r, const std::string& requester,
                           uint64_t sequence, bool write, bool direct, bool ok,
                           bool direct_failed) {
@@ -248,6 +272,9 @@ inline std::string Format(const Owner& r, const std::string& requester,
     transfer_trace::Quoted(out, requester);
     out << ",\"sequence\":" << sequence << ",\"op\":\""
         << (write ? "WRITE" : "READ")
+        << "\",\"sampled\":" << std::boolalpha << r.sampled
+        << ",\"sample_period\":" << r.sample_period
+        << ",\"sample_key\":\"" << std::hex << r.sample_key << std::dec
         << "\",\"handler_begin_ns\":" << r.begin_ns
         << ",\"handler_end_ns\":" << r.end_ns
         << ",\"handler_wall_ns\":" << Elapsed(r.begin_ns, r.end_ns)
@@ -274,7 +301,7 @@ inline void Emit(const Owner& r, const std::string& requester,
                  const transfer_trace::Config& config =
                      transfer_trace::GetConfig()) noexcept {
     const auto handler = Elapsed(r.begin_ns, r.end_ns);
-    if (!r.enabled || (ok && r.begin_ns && r.end_ns >= r.begin_ns &&
+    if (!r.enabled || (!r.sampled && ok && r.begin_ns && r.end_ns >= r.begin_ns &&
                        handler < config.slow_ns &&
                        r.queue_wait_ns < config.slow_ns - handler))
         return;

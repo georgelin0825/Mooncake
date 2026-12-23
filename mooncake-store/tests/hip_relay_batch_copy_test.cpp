@@ -7,6 +7,7 @@
 #include <future>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace mooncake::store::device_relay_detail {
@@ -110,6 +111,7 @@ class FakeHipRuntime {
         return copy_streams_;
     }
     int64_t TraceThresholdMs() const { return trace_threshold_ms; }
+    uint64_t TraceSamplePeriod() const { return trace_sample_period; }
     // Each reading advances the fake clock by 1 ns; a drain adds
     // sync_cost_ns.
     int64_t NowNs() {
@@ -171,6 +173,7 @@ class FakeHipRuntime {
     bool use_batch = true;
     size_t async_fail_at = 0;  // 1-based CopyAsync call to refuse; 0: none
     int64_t trace_threshold_ms = -1;
+    uint64_t trace_sample_period = 0;
     int64_t sync_cost_ns = 0;
     int current_device = 0;
 
@@ -1107,6 +1110,164 @@ TEST_F(HipRelayBatchCopyTest, TraceByteCounterSaturatesOnInvalidHugeInput) {
     EXPECT_TRUE(runtime.Traces()[0].bytes_overflow);
     EXPECT_EQ(runtime.Traces()[0].bytes, std::numeric_limits<uint64_t>::max());
     EXPECT_EQ(runtime.Traces()[0].enqueue_calls, 0u);
+}
+
+TEST(HipRelayTraceSampleTest, PeriodParsesWholeNumbersOnly) {
+    EXPECT_EQ(RelayTraceSamplePeriod(nullptr), 0u);
+    EXPECT_EQ(RelayTraceSamplePeriod(""), 0u);
+    EXPECT_EQ(RelayTraceSamplePeriod("0"), 0u);
+    EXPECT_EQ(RelayTraceSamplePeriod("1"), 1u);
+    EXPECT_EQ(RelayTraceSamplePeriod("256"), 256u);
+    EXPECT_EQ(RelayTraceSamplePeriod("18446744073709551615"), UINT64_MAX);
+    for (const char* bad : {"-1", "+2", " 2", "2 ", "x", "2k", "1.5",
+                            "18446744073709551616"})
+        EXPECT_EQ(RelayTraceSamplePeriod(bad), 0u) << bad;
+}
+
+TEST(HipRelayTraceSampleTest, KeyDependsOnlyOnRequesterAndSequence) {
+    const uint64_t key = RelayTraceSampleKey("p-requester", 42);
+    EXPECT_EQ(key, RelayTraceSampleKey("p-requester", 42));
+    EXPECT_NE(key, RelayTraceSampleKey("p-requester", 43));
+    EXPECT_NE(key, RelayTraceSampleKey("q-requester", 42));
+    // Same request on another thread: same key, same decision.
+    uint64_t other = 0;
+    std::thread([&] { other = RelayTraceSampleKey("p-requester", 42); })
+        .join();
+    EXPECT_EQ(other, key);
+    // Extremes still hash.
+    EXPECT_NE(RelayTraceSampleKey("", 0), RelayTraceSampleKey("", UINT64_MAX));
+    EXPECT_FALSE(RelayTraceSampled(key, 0));
+    EXPECT_TRUE(RelayTraceSampled(key, 1));
+}
+
+TEST(HipRelayTraceSampleTest, PicksAboutOneInPeriodSpreadOverSequences) {
+    for (uint64_t period : {128u, 256u}) {
+        size_t picked = 0;
+        const size_t total = 1 << 18;
+        for (const char* requester : {"pA", "pB"}) {
+            for (uint64_t seq = 0; seq < total / 2; ++seq)
+                picked += RelayTraceSampled(
+                    RelayTraceSampleKey(requester, seq), period);
+        }
+        const double expected = double(total) / period;
+        EXPECT_GT(picked, expected * 0.85) << period;
+        EXPECT_LT(picked, expected * 1.15) << period;
+    }
+}
+
+TEST(HipRelayTraceSampleTest, OnlyOwnerPathsCount) {
+    EXPECT_TRUE(RelayTraceOwnerPath("onehop"));
+    EXPECT_TRUE(RelayTraceOwnerPath("owner-slot"));
+    EXPECT_FALSE(RelayTraceOwnerPath("requester-slot"));
+    EXPECT_FALSE(RelayTraceOwnerPath(""));
+    EXPECT_FALSE(RelayTraceOwnerPath(nullptr));
+}
+
+TEST_F(HipRelayBatchCopyTest, SamplingOffKeepsTheThresholdSelection) {
+    runtime.trace_threshold_ms = 0;
+    const std::string requester = "p";
+    Copier copier(runtime);
+    {
+        RelayCopyTraceScope scope("onehop", requester, 7, false);
+        EXPECT_TRUE(copier.Copy(0, Pieces()));
+    }
+    ASSERT_EQ(runtime.Traces().size(), 1u);
+    const auto t = runtime.Traces()[0];
+    EXPECT_FALSE(t.sampled);
+    EXPECT_EQ(t.sample_period, 0u);
+    EXPECT_EQ(t.sample_key, 0u);
+}
+
+TEST_F(HipRelayBatchCopyTest, SampledOwnerCopyIsReportedWithoutThreshold) {
+    runtime.trace_sample_period = 1;  // every owner-side request
+    const std::string requester = "p";
+    Copier copier(runtime);
+    for (const char* path : {"onehop", "owner-slot"}) {
+        RelayCopyTraceScope scope(path, requester, 9, true);
+        EXPECT_TRUE(copier.Copy(0, Pieces()));
+    }
+    const auto traces = runtime.Traces();
+    ASSERT_EQ(traces.size(), 2u);
+    for (const auto& t : traces) {
+        EXPECT_TRUE(t.sampled);
+        EXPECT_EQ(t.sample_period, 1u);
+        EXPECT_EQ(t.sample_key, RelayTraceSampleKey(requester, 9));
+        EXPECT_EQ(t.context.sequence, 9u);
+        EXPECT_EQ(t.enqueue_calls, 1u);
+    }
+}
+
+TEST_F(HipRelayBatchCopyTest, RequesterSideAndUntaggedCopiesAreNeverSampled) {
+    runtime.trace_sample_period = 1;
+    const std::string requester = "p";
+    Copier copier(runtime);
+    {
+        RelayCopyTraceScope scope("requester-slot", requester, 9, true);
+        EXPECT_TRUE(copier.Copy(0, Pieces()));
+    }
+    EXPECT_TRUE(copier.Copy(0, Pieces()));  // no scope
+    EXPECT_TRUE(runtime.Traces().empty());
+    EXPECT_EQ(runtime.ClockReads(), 0u);  // not timed either
+}
+
+TEST_F(HipRelayBatchCopyTest, UnsampledOwnerCopiesAreNotTimed) {
+    runtime.trace_sample_period = 256;
+    const std::string requester = "p";
+    // Find one sequence that is picked and one that is not.
+    uint64_t picked = UINT64_MAX, skipped = UINT64_MAX;
+    for (uint64_t seq = 0; picked == UINT64_MAX || skipped == UINT64_MAX;
+         ++seq) {
+        const bool s = RelayTraceSampled(RelayTraceSampleKey(requester, seq),
+                                         256);
+        (s ? picked : skipped) = std::min(s ? picked : skipped, seq);
+    }
+    Copier copier(runtime);
+    {
+        RelayCopyTraceScope scope("onehop", requester, skipped, false);
+        EXPECT_TRUE(copier.Copy(0, Pieces()));
+    }
+    EXPECT_EQ(runtime.ClockReads(), 0u);
+    {
+        RelayCopyTraceScope scope("onehop", requester, picked, false);
+        EXPECT_TRUE(copier.Copy(0, Pieces()));
+    }
+    ASSERT_EQ(runtime.Traces().size(), 1u);
+    EXPECT_EQ(runtime.Traces()[0].context.sequence, picked);
+    EXPECT_TRUE(runtime.Traces()[0].sampled);
+}
+
+TEST_F(HipRelayBatchCopyTest, SlowCallsStayReportedWhenNotSampled) {
+    runtime.trace_threshold_ms = 1;
+    runtime.trace_sample_period = 256;
+    runtime.sync_cost_ns = 2000000;
+    const std::string requester = "p";
+    uint64_t skipped = 0;
+    while (RelayTraceSampled(RelayTraceSampleKey(requester, skipped), 256))
+        ++skipped;
+    Copier copier(runtime);
+    {
+        RelayCopyTraceScope scope("onehop", requester, skipped, false);
+        EXPECT_TRUE(copier.Copy(0, Pieces()));
+    }
+    {
+        // Requester side keeps the threshold too.
+        RelayCopyTraceScope scope("requester-slot", requester, skipped, false);
+        EXPECT_TRUE(copier.Copy(0, Pieces()));
+    }
+    const auto traces = runtime.Traces();
+    ASSERT_EQ(traces.size(), 2u);
+    for (const auto& t : traces) EXPECT_FALSE(t.sampled);
+}
+
+TEST(HipRelayTraceSampleTest, AsciiWhitespaceAndSignsAreRejected) {
+    for (const char* space : {" ", "\t", "\n", "\r", "\v", "\f"}) {
+        for (const char* token : {"2", "+2", "-1"}) {
+            const std::string value = std::string(space) + token;
+            EXPECT_EQ(RelayTraceSamplePeriod(value.c_str()), 0u);
+        }
+        const std::string trailing = std::string("2") + space;
+        EXPECT_EQ(RelayTraceSamplePeriod(trailing.c_str()), 0u);
+    }
 }
 
 }  // namespace

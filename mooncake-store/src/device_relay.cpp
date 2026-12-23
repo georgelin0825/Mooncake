@@ -27,6 +27,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <unistd.h>
 
 #include <async_simple/coro/SyncAwait.h>
 #include <glog/logging.h>
@@ -359,6 +360,9 @@ class HipRelayBatchRuntime {
                 std::getenv("MC_RELAY_COPY_TRACE_MS"));
         return threshold;
     }
+    uint64_t TraceSamplePeriod() const {
+        return device_relay_detail::RelayTraceSamplePeriodFromEnvironment();
+    }
     int64_t NowNs() const {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())
@@ -386,6 +390,9 @@ class HipRelayBatchRuntime {
                      << " enqueue_sum_us=" << us(t.enqueue_sum_ns)
                      << " enqueue_max_us=" << us(t.enqueue_max_ns)
                      << " drain_us=" << us(t.drain_ns)
+                     << " sampled=" << t.sampled
+                     << " sample_period=" << t.sample_period
+                     << " sample_key=" << std::hex << t.sample_key << std::dec
                      << " clock=steady_clock begin_ns=" << t.begin_ns
                      << " end_ns=" << t.end_ns;
     }
@@ -634,6 +641,16 @@ class DeviceRelay::Impl {
                   << outbound + inbound << " slots of " << options_.slot_bytes
                   << " bytes on " << stagings_.size() << " device(s), up to "
                   << roundsInFlight() << " rounds of an operation at once";
+        if (device_relay_detail::RelayTraceSamplePeriodFromEnvironment() != 0 ||
+            device_relay_detail::RelayTraceSamplePeriod(
+                std::getenv("MC_HIP_MAPPING_TRACE")) != 0) {
+            try {
+                LOG(INFO) << relay_phase_trace::FormatIdentity(
+                    requester_, segment_name_, endpoint_, options_.owner_name,
+                    static_cast<uint64_t>(getpid()));
+            } catch (...) {
+            }
+        }
         return true;
     }
 
@@ -843,7 +860,15 @@ class DeviceRelay::Impl {
 
     Response transfer(Request request) {
         relay_phase_trace::Owner trace;
-        trace.enabled = transfer_trace::GetConfig().enabled;
+        trace.sample_period =
+            device_relay_detail::RelayTraceSamplePeriodFromEnvironment();
+        if (trace.sample_period != 0) {
+            trace.sample_key = device_relay_detail::RelayTraceSampleKey(
+                request.requester, request.sequence);
+            trace.sampled = device_relay_detail::RelayTraceSampled(
+                trace.sample_key, trace.sample_period);
+        }
+        trace.enabled = transfer_trace::GetConfig().enabled || trace.sampled;
         trace.begin_ns = relay_phase_trace::Now(trace.enabled);
         if (trace.enabled) {
             if (const auto* timing = current_rpc_worker_timing) {

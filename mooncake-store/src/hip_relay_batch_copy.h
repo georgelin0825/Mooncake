@@ -1,5 +1,7 @@
 #pragma once
 
+#include "relay_trace_sample.h"
+
 #include <hip/hip_runtime_api.h>
 
 #include <algorithm>
@@ -82,6 +84,9 @@ struct RelayCopyTrace {
     int64_t enqueue_sum_ns = 0;
     int64_t enqueue_max_ns = 0;
     int64_t drain_ns = 0;  // all Drain calls, retries included
+    uint64_t sample_period = 0;
+    uint64_t sample_key = 0;
+    bool sampled = false;
 };
 
 // Internal to the HIP relay. Runtime supplies HIP calls and the retry wait so
@@ -140,10 +145,23 @@ class HipRelayBatchCopier {
                   bool source_ready, bool owner_ready = false) {
         if (pieces.empty()) return true;
         const int64_t threshold_ms = runtime_.TraceThresholdMs();
-        if (threshold_ms < 0)
+        const uint64_t period = runtime_.TraceSamplePeriod();
+        const auto& context = CurrentRelayCopyTraceContext();
+        uint64_t sample_key = 0;
+        bool sampled = false;
+        if (period != 0 && context.requester != nullptr &&
+            RelayTraceOwnerPath(context.path)) {
+            sample_key =
+                RelayTraceSampleKey(*context.requester, context.sequence);
+            sampled = RelayTraceSampled(sample_key, period);
+        }
+        if (threshold_ms < 0 && !sampled)
             return CopyPhases(device, pieces, source_ready, nullptr);
         RelayCopyTrace trace;
-        trace.context = CurrentRelayCopyTraceContext();
+        trace.context = context;
+        trace.sample_period = period;
+        trace.sample_key = sample_key;
+        trace.sampled = sampled;
         trace.device = device;
         trace.batch = runtime_.UseBatch();
         trace.skip_producer_event = source_ready;
@@ -163,7 +181,8 @@ class HipRelayBatchCopier {
         trace.end_ns = runtime_.NowNs();
         trace.total_ns = trace.end_ns - trace.begin_ns;
         // Division avoids overflowing an accepted large millisecond threshold.
-        if (trace.total_ns / 1000000 >= threshold_ms)
+        if (sampled || (threshold_ms >= 0 &&
+                        trace.total_ns / 1000000 >= threshold_ms))
             runtime_.ReportTrace(trace);
         return trace.ok;
     }
