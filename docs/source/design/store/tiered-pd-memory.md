@@ -242,11 +242,28 @@ copy has finished.
 | Path | How the copy is waited for |
 |---|---|
 | `AcceleratorDevice::Copy` (HIP) | on its per-thread non-blocking stream, after an event wait on the null stream's work so far, then `hipStreamSynchronize` of that stream, also after a failed enqueue; the `hipMemcpy` paths (`MC_HIP_COPY_SYNC=1`, no stream or event) synchronize the null stream (9db615f1) |
-| Relay staging (both sides, host or device memory) | `copyIn`/`copyOut` use `Copy`: the peer is asked only after the slot holds the bytes, a slot is released only after they left it |
+| Relay staging (both sides, host or device memory) | HIP batches use a per-thread non-blocking stream with an explicit producer-event wait, retain `hipMemcpyBatchAsync`, and synchronize before returning. Builds without that API keep `copyIn`/`copyOut` through `Copy`. |
 | `LOCAL_MEMCPY` (`CopyAsync`) | the task waits for every device it enqueued on (`SynchronizeCopies`) before it completes, also after a failed copy or an exception; a stream counts as pending from before its enqueue |
 | Tiered batch split | completes after every part has completed; a part that cannot be submitted waits for the parts already running |
 | Relay operations with rounds in flight | complete, fall back or fail after every round has ended |
 | Device segments (Transfer Engine, `hip`) | slices complete on a `hipEvent` recorded after the copies (`HipTransport`, unchanged) |
+
+For HIP relay batches, stream creation or event ordering failure returns an
+error before copying. A batch-copy failure is reported without a synchronous
+per-piece fallback. One-hop copies also report an attempted copy's failure,
+while an unavailable one-hop mapping retains the existing two-hop route.
+
+If HIP stream synchronization reports an error, the relay keeps the current
+call, worker, staging slot and serving request active while checking the same
+stream again. Retries wait with a delay capped at 100 ms. Only a successful
+synchronization confirms completion, after which the call reports failure.
+If HIP never confirms completion, the operation remains held for external
+fault handling. This local-copy rule does not extend the transport's existing
+remote-mapping or retired-slot teardown lifetime guarantees.
+
+The producer event covers previously submitted null-stream work. Producers on
+other non-blocking streams must satisfy the existing caller-side fence contract
+before submission, as ATOM does with `producer_fenced=1`.
 
 `memcpy_worker_test` shows the `LOCAL_MEMCPY` rule on the CPU with an
 accelerator whose copies only happen when waited for (the exception case
@@ -419,6 +436,10 @@ CPU (a container from a ROCm image, without GPU devices):
   stream, queued copies of a task ordered once, a stream that cannot be
   ordered not used, streams and events destroyed when their thread exits
   and left alone once the runtime is gone.
+- `hip_relay_batch_copy_test` uses a fake HIP runtime to check stream and event
+  flags, event ordering, batching limits, partial enqueue recovery, deferred
+  payload completion, retention during repeated synchronization errors and
+  thread cleanup. It needs HIP headers with batch-copy support, but no GPU.
 - `replica_allocator_test` also checks that the master's setting overrides
   `MC_MASTER_STRICT_PREFERRED_SEGMENTS`.
 - `device_segment_test`: configuration, and a device that does not exist.

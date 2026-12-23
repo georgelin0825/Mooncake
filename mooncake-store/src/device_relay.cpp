@@ -40,6 +40,9 @@
 
 #if defined(USE_HIP)
 #include "transport/hip_transport/hip_transport.h"
+#if defined(MC_HIP_HAS_MEMCPY_BATCH)
+#include "hip_relay_batch_copy.h"
+#endif
 #endif
 
 namespace mooncake::store {
@@ -267,6 +270,77 @@ class HostRelayStaging final : public DeviceRelayStaging {
 };
 
 #if defined(USE_HIP)
+#if defined(MC_HIP_HAS_MEMCPY_BATCH)
+std::atomic<bool> hip_relay_process_exiting{false};
+
+void MarkHipRelayProcessExiting() { hip_relay_process_exiting.store(true); }
+
+class HipRelayBatchRuntime {
+   public:
+    hipError_t SetDevice(int32_t device) { return hipSetDevice(device); }
+    int CurrentDevice() {
+        int device = -1;
+        if (hipGetDevice(&device) != hipSuccess) ClearError();
+        return device;
+    }
+    hipError_t CreateStream(hipStream_t* stream, unsigned int flags) {
+        const auto error = hipStreamCreateWithFlags(stream, flags);
+        if (error == hipSuccess) {
+            // Register after HIP initializes so this runs before HIP teardown.
+            static const bool registered =
+                std::atexit(MarkHipRelayProcessExiting) == 0;
+            (void)registered;
+        }
+        return error;
+    }
+    hipError_t CreateEvent(hipEvent_t* event, unsigned int flags) {
+        return hipEventCreateWithFlags(event, flags);
+    }
+    hipError_t RecordEvent(hipEvent_t event, hipStream_t stream) {
+        return hipEventRecord(event, stream);
+    }
+    hipError_t WaitEvent(hipStream_t stream, hipEvent_t event,
+                         unsigned int flags) {
+        return hipStreamWaitEvent(stream, event, flags);
+    }
+    hipError_t CopyAsync(void* dst, const void* src, size_t size,
+                         hipStream_t stream) {
+        return hipMemcpyAsync(dst, src, size, hipMemcpyDefault, stream);
+    }
+    hipError_t CopyBatch(void** dsts, void** srcs, size_t* sizes, size_t count,
+                         size_t* failed, hipStream_t stream) {
+        return hipMemcpyBatchAsync(dsts, srcs, sizes, count, nullptr, nullptr,
+                                   0, failed, stream);
+    }
+    hipError_t Synchronize(hipStream_t stream) {
+        return hipStreamSynchronize(stream);
+    }
+    hipError_t DestroyStream(hipStream_t stream) {
+        return hipStreamDestroy(stream);
+    }
+    hipError_t DestroyEvent(hipEvent_t event) { return hipEventDestroy(event); }
+    void ClearError() { (void)hipGetLastError(); }
+    void ReportError(const char* phase, int32_t device, hipError_t error) {
+        LOG(ERROR) << "HIP relay batch copy " << phase << " on device "
+                   << device << ": " << hipGetErrorString(error);
+    }
+    void WaitBeforeRetry(std::chrono::milliseconds delay) {
+        std::this_thread::sleep_for(delay);
+    }
+    bool Alive() const { return !hip_relay_process_exiting.load(); }
+};
+
+using HipRelayBatchCopier =
+    device_relay_detail::HipRelayBatchCopier<HipRelayBatchRuntime>;
+
+HipRelayBatchCopier& ThreadRelayBatchCopier() {
+    // Threads can outlive static destruction. The runtime is process-owned.
+    static auto* runtime = new HipRelayBatchRuntime();
+    thread_local HipRelayBatchCopier copier(*runtime);
+    return copier;
+}
+#endif
+
 class HipRelayStaging final : public DeviceRelayStaging {
    public:
     HipRelayStaging(const device::AcceleratorDevice* device, int32_t device_id,
@@ -309,92 +383,15 @@ class HipRelayStaging final : public DeviceRelayStaging {
     }
 
 #if defined(MC_HIP_HAS_MEMCPY_BATCH)
-    // One hipMemcpyBatchAsync for the whole batch instead of a hipMemcpy and
-    // a wait per piece: about 15% more bandwidth between host memory and HBM
-    // for 64 pieces of 2.4 MiB on MI455X (89 -> 101 GB/s to the device, 85 ->
-    // 99 GB/s from it), and as much across trays. The stream is a blocking
-    // one, so it is ordered after the work already on the device's null
-    // stream, as the single copies are; the wait at the end returns once
-    // every piece has landed.
+    // Keep the batched enqueue while ordering a non-blocking stream after
+    // producer work already queued on the null stream. A synchronization
+    // error retains this call until that stream is confirmed complete.
     bool copyBatch(const std::vector<CopyPiece>& pieces) override {
-        if (pieces.empty()) return true;
-        device_->SetContext(device_id_);
-        hipStream_t stream = batchStream(device_id_);
-        if (stream == nullptr) return false;
-        std::vector<void*> dsts, srcs;
-        std::vector<size_t> sizes;
-        dsts.reserve(pieces.size());
-        srcs.reserve(pieces.size());
-        sizes.reserve(pieces.size());
-        for (const auto& piece : pieces) {
-            dsts.push_back(piece.dst);
-            srcs.push_back(const_cast<void*>(piece.src));
-            sizes.push_back(piece.length);
-        }
-        bool ok = true;
-        for (size_t begin = 0; ok && begin < pieces.size();
-             begin += kMaxCopiesPerBatch) {
-            const size_t count =
-                std::min(kMaxCopiesPerBatch, pieces.size() - begin);
-            size_t failed = count;
-            hipError_t err =
-                count == 1
-                    ? hipMemcpyAsync(dsts[begin], srcs[begin], sizes[begin],
-                                     hipMemcpyDefault, stream)
-                    : hipMemcpyBatchAsync(dsts.data() + begin,
-                                          srcs.data() + begin,
-                                          sizes.data() + begin, count, nullptr,
-                                          nullptr, 0, &failed, stream);
-            if (err == hipSuccess) continue;
-            (void)hipGetLastError();
-            // The pieces from the one the runtime refused on go one by one.
-            for (size_t i = begin + (failed < count ? failed : 0);
-                 ok && i < begin + count; ++i) {
-                if (hipMemcpyAsync(dsts[i], srcs[i], sizes[i], hipMemcpyDefault,
-                                   stream) != hipSuccess) {
-                    (void)hipGetLastError();
-                    ok = false;
-                }
-            }
-        }
-        // Also after a failure: nothing queued may still be running when the
-        // caller redoes the copies or hands the memory on.
-        if (hipStreamSynchronize(stream) != hipSuccess) {
-            (void)hipGetLastError();
-            ok = false;
-        }
-        return ok;
+        return ThreadRelayBatchCopier().Copy(device_id_, pieces);
     }
 #endif
 
    private:
-#if defined(MC_HIP_HAS_MEMCPY_BATCH)
-    // hipMemcpyBatchAsync faults inside the runtime above this many copies.
-    static constexpr size_t kMaxCopiesPerBatch = 8192;
-
-    // A blocking stream per (thread, device), destroyed with its thread.
-    static hipStream_t batchStream(int32_t device_id) {
-        struct Streams {
-            std::unordered_map<int32_t, hipStream_t> by_device;
-            ~Streams() {
-                for (auto& [device, stream] : by_device)
-                    if (hipStreamDestroy(stream) != hipSuccess)
-                        (void)hipGetLastError();
-            }
-        };
-        thread_local Streams streams;
-        auto it = streams.by_device.find(device_id);
-        if (it != streams.by_device.end()) return it->second;
-        hipStream_t stream = nullptr;
-        if (hipStreamCreateWithFlags(&stream, hipStreamDefault) != hipSuccess) {
-            (void)hipGetLastError();
-            return nullptr;
-        }
-        streams.by_device.emplace(device_id, stream);
-        return stream;
-    }
-#endif
-
     const device::AcceleratorDevice* device_;
     int32_t device_id_;
     void* base_;
@@ -948,6 +945,11 @@ class DeviceRelay::Impl {
                 batch.push_back({host, piece.slot, piece.length});
         }
         if (staging.copyBatch(batch)) return true;
+#if defined(USE_HIP) && defined(MC_HIP_HAS_MEMCPY_BATCH)
+        // This implementation supports batching. Its failure is a real
+        // failure, and must not select the synchronous per-piece fallback.
+        if (dynamic_cast<HipRelayStaging*>(&staging)) return false;
+#endif
         // A failed batch may have copied some pieces; copying them again
         // writes the same bytes.
         for (const auto& piece : pieces) {
@@ -962,19 +964,19 @@ class DeviceRelay::Impl {
     // Serves `request` in one hop when the device transport maps the
     // requester's slot into this process: the bytes served, or nothing when
     // the request has to go through a slot here (a range the transport
-    // cannot map, a failed copy, the option off). A failed copy leaves
-    // nothing the slot path does not overwrite.
-    std::optional<uint64_t> serveOneHop(SegmentHandle segment,
-                                        const Request& request,
-                                        DeviceRelayStaging& staging) {
-#if defined(USE_HIP)
-        if (!options_.one_hop) return std::nullopt;
+    // cannot map or the option off). Once a copy was attempted, its failure
+    // is reported to the caller without starting another copy path.
+    tl::expected<std::optional<uint64_t>, ErrorCode> serveOneHop(
+        SegmentHandle segment, const Request& request,
+        DeviceRelayStaging& staging) {
+#if defined(USE_HIP) && defined(MC_HIP_HAS_MEMCPY_BATCH)
+        if (!options_.one_hop) return std::optional<uint64_t>{};
         auto* hip = dynamic_cast<HipTransport*>(engine_->getTransport("hip"));
-        if (!hip) return std::nullopt;
+        if (!hip) return std::optional<uint64_t>{};
         // The mapping is made for the current device, the one that copies.
         if (hipSetDevice(staging.deviceId()) != hipSuccess) {
             (void)hipGetLastError();
-            return std::nullopt;
+            return std::optional<uint64_t>{};
         }
         std::vector<DeviceRelayStaging::CopyPiece> batch;
         batch.reserve(request.ranges.size());
@@ -982,7 +984,7 @@ class DeviceRelay::Impl {
         for (const auto& range : request.ranges) {
             uint64_t mapped = request.staging_address + range.staging_offset;
             if (hip->mapRemoteAddress(mapped, range.length, segment) != 0)
-                return std::nullopt;
+                return std::optional<uint64_t>{};
             void* host = reinterpret_cast<void*>(range.address);
             void* peer = reinterpret_cast<void*>(mapped);
             if (request.write)
@@ -991,13 +993,14 @@ class DeviceRelay::Impl {
                 batch.push_back({peer, host, range.length});
             bytes += range.length;
         }
-        if (!staging.copyBatch(batch)) return std::nullopt;
-        return bytes;
+        if (!staging.copyBatch(batch))
+            return tl::unexpected(ErrorCode::TRANSFER_FAIL);
+        return std::optional<uint64_t>{bytes};
 #else
         (void)segment;
         (void)request;
         (void)staging;
-        return std::nullopt;
+        return std::optional<uint64_t>{};
 #endif
     }
 
@@ -1078,10 +1081,17 @@ class DeviceRelay::Impl {
         // One hop: the host segment straight to or from the requester's slot
         // as mapped here. The slot taken above only picks the device and
         // keeps the number of requests served at once where it was.
-        if (auto served = serveOneHop(segment, request, staging)) {
+        auto served = serveOneHop(segment, request, staging);
+        if (!served) {
+            // HIP copy failures reach here only after the stream settles.
+            // Unknown completion keeps serve and its region guard active.
             inbound_.release(*slot);
-            served_bytes_ += *served;
-            device_bytes_[slot->device] += *served;
+            return {false, "one-hop staging copy failed"};
+        }
+        if (served->has_value()) {
+            inbound_.release(*slot);
+            served_bytes_ += **served;
+            device_bytes_[slot->device] += **served;
             ++one_hop_requests_;
             return {true, {}};
         }
