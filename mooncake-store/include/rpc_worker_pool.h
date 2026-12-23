@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "rpc_worker_timing.h"
+
 #include <asio/thread_pool.hpp>
 #include <async_simple/coro/Lazy.h>
 #include <ylt/coro_io/coro_io.hpp>
@@ -38,12 +40,19 @@ class PooledHandler<Method, Service, std::tuple<Params...>> {
     using Result = ::util::function_return_type_t<decltype(Method)>;
 
    public:
-    PooledHandler(Service& service, asio::thread_pool::executor_type executor)
-        : service_(service), executor_(executor) {}
+    PooledHandler(Service& service, asio::thread_pool::executor_type executor,
+                  RpcWorkerTimingConfig timing = {})
+        : service_(service), executor_(executor), timing_(timing) {}
 
     async_simple::coro::Lazy<Result> Handle(Params... params) {
+        const uint64_t queued = timing_.enabled ? timing_.now() : 0;
         auto result = co_await coro_io::post(
             [&]() -> Result {
+                if (timing_.enabled) {
+                    const RpcWorkerTiming timing{queued, timing_.now()};
+                    ScopedRpcWorkerTiming context(timing);
+                    return (service_.*Method)(std::move(params)...);
+                }
                 return (service_.*Method)(std::move(params)...);
             },
             executor_);
@@ -53,6 +62,7 @@ class PooledHandler<Method, Service, std::tuple<Params...>> {
    private:
     Service& service_;
     asio::thread_pool::executor_type executor_;
+    RpcWorkerTimingConfig timing_;
 };
 
 }  // namespace rpc_worker_pool_detail
@@ -81,10 +91,11 @@ class RpcWorkerPool {
     // an adapter method without changing wire IDs).
     template <auto Method, typename Service>
     void Register(coro_rpc::coro_rpc_server& server, Service& service,
-                  uint32_t route_key = coro_rpc::func_id<Method>()) {
+                  uint32_t route_key = coro_rpc::func_id<Method>(),
+                  RpcWorkerTimingConfig timing = {}) {
         using Handler = rpc_worker_pool_detail::PooledHandler<Method, Service>;
         auto handler =
-            std::make_shared<Handler>(service, threads_.get_executor());
+            std::make_shared<Handler>(service, threads_.get_executor(), timing);
         server.register_handler<&Handler::Handle>(handler.get(), route_key);
         handlers_.push_back(std::move(handler));
     }

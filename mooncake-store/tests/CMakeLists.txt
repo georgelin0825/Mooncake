@@ -78,6 +78,18 @@ set_tests_properties(
     "MC_STORE_BATCH_GET_INTO_GROUP_BY_TARGET=1;MC_STORE_TRANSFER_TRACE=1;MC_STORE_TRANSFER_TRACE_SLOW_US=0"
 )
 
+add_store_test(relay_phase_trace_test relay_phase_trace_test.cpp)
+set_tests_properties(relay_phase_trace_test PROPERTIES TIMEOUT 120)
+add_store_test(relay_phase_operation_test relay_phase_operation_test.cpp)
+set_tests_properties(
+  relay_phase_operation_test
+  PROPERTIES TIMEOUT 240 ENVIRONMENT
+             "MC_STORE_TRANSFER_TRACE=1;MC_STORE_TRANSFER_TRACE_SLOW_US=0")
+add_test(NAME relay_phase_operation_off_test COMMAND relay_phase_operation_test)
+set_tests_properties(
+  relay_phase_operation_off_test PROPERTIES TIMEOUT 240 ENVIRONMENT
+                                            "MC_STORE_TRANSFER_TRACE=0")
+
 add_store_test(transfer_trace_operation_test transfer_trace_operation_test.cpp)
 set_tests_properties(transfer_trace_operation_test PROPERTIES TIMEOUT 60)
 add_store_test(buffer_allocator_test buffer_allocator_test.cpp)
@@ -753,9 +765,13 @@ add_ha_test(master_service_ha_test ha/master_service_ha_test.cpp)
 
 foreach(
   target
-  hot_standby_service_test oplog_applier_test oplog_batch_codec_test
-  oplog_batch_standby_reader_test oplog_batch_storage_test
-  ordered_oplog_writer_test ha_journal_test)
+  hot_standby_service_test
+  oplog_applier_test
+  oplog_batch_codec_test
+  oplog_batch_standby_reader_test
+  oplog_batch_storage_test
+  ordered_oplog_writer_test
+  ha_journal_test)
   target_link_libraries(${target} PRIVATE Mooncake::xxhash)
 endforeach()
 

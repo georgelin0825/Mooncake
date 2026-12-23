@@ -36,6 +36,7 @@
 #include "device/accelerator_registry.h"
 #include "multi_transport_locality.h"
 #include "rpc_worker_pool.h"
+#include "relay_phase_trace.h"
 #include "store_rpc_client_io_context.h"
 
 #if defined(USE_HIP)
@@ -100,10 +101,11 @@ class RelayOperationState : public OperationState {
         return result_.has_value();
     }
 
-    void set_completed(ErrorCode error_code) {
+    void set_completed(ErrorCode error_code, uint64_t* completed_ns = nullptr) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             result_.emplace(error_code);
+            if (completed_ns) *completed_ns = relay_phase_trace::Now(true);
             // Relay failure can leave peer work or a TE fallback outstanding.
             publish_transfer_trace(error_code, std::nullopt);
         }
@@ -505,7 +507,9 @@ class DeviceRelay::Impl {
         transfer_pool_ = std::make_unique<RpcWorkerPool>(
             std::min<size_t>(inbound, kMaxThreads));
         fence_pool_ = std::make_unique<RpcWorkerPool>(2);
-        transfer_pool_->Register<&Impl::transfer>(*server_, *this);
+        transfer_pool_->Register<&Impl::transfer>(
+            *server_, *this, coro_rpc::func_id<&Impl::transfer>(),
+            RpcWorkerTimingConfig{transfer_trace::GetConfig().enabled});
         fence_pool_->Register<&Impl::fence>(*server_, *this);
         server_->async_start();
         if (auto error = server_->get_errc()) {
@@ -688,12 +692,29 @@ class DeviceRelay::Impl {
         std::vector<DeviceRelayTransfer> transfers,
         TransferRequest::OpCode opcode, Fallback fallback) {
         auto state = std::make_shared<RelayOperationState>();
+        auto trace = relay_phase_trace::NewRequester(
+            requester_, opcode == TransferRequest::WRITE);
+        if (trace) {
+            trace->transfers = transfers.size();
+            for (const auto& transfer : transfers)
+                trace->bytes += transfer.length;
+        }
+        bool stopped = false;
         {
             std::lock_guard<std::mutex> lock(queue_mutex_);
-            if (stopping_) return nullptr;
-            queue_.push_back({std::move(transfers),
-                              opcode == TransferRequest::WRITE,
-                              std::move(fallback), state});
+            stopped = stopping_;
+            if (!stopped)
+                queue_.push_back(
+                    {std::move(transfers), opcode == TransferRequest::WRITE,
+                     std::move(fallback), state, std::move(trace)});
+        }
+        if (stopped) {
+            if (trace) {
+                trace->completed_ns = relay_phase_trace::Now(true);
+                trace->result = static_cast<int>(ErrorCode::TRANSFER_FAIL);
+                relay_phase_trace::Emit(*trace);
+            }
+            return nullptr;
         }
         queue_cv_.notify_one();
         return state;
@@ -735,12 +756,34 @@ class DeviceRelay::Impl {
     // ---- service: this client owns the host segment -----------------------
 
     Response transfer(Request request) {
-        if (!enter(request.requester, request.sequence)) {
+        relay_phase_trace::Owner trace;
+        trace.enabled = transfer_trace::GetConfig().enabled;
+        trace.begin_ns = relay_phase_trace::Now(trace.enabled);
+        if (trace.enabled) {
+            if (const auto* timing = current_rpc_worker_timing) {
+                trace.queue_observed = true;
+                trace.queue_wait_ns = relay_phase_trace::Elapsed(
+                    timing->queued_ns, timing->started_ns);
+            }
+            trace.pieces = request.ranges.size();
+            for (const auto& range : request.ranges)
+                trace.bytes += range.length;
+        }
+        const bool entered = [&] {
+            relay_phase_trace::Timer timer(trace.enabled ? &trace.enter_ns
+                                                         : nullptr);
+            return enter(request.requester, request.sequence);
+        }();
+        if (!entered) {
             ++rejected_requests_;
+            trace.end_ns = relay_phase_trace::Now(trace.enabled);
+            relay_phase_trace::Emit(trace, request.requester, request.sequence,
+                                    request.write, request.direct, false,
+                                    false);
             return {false, "request fenced before it started", false,
                     options_.owner_name};
         }
-        Response response = serve(request);
+        Response response = serve(request, trace);
         response.owner = options_.owner_name;
         leave(request.requester, request.sequence);
         if (response.ok) {
@@ -755,6 +798,10 @@ class DeviceRelay::Impl {
             LOG(WARNING) << "Device relay rejected a request from "
                          << request.segment << ": " << response.error;
         }
+        trace.end_ns = relay_phase_trace::Now(trace.enabled);
+        relay_phase_trace::Emit(trace, request.requester, request.sequence,
+                                request.write, request.direct, response.ok,
+                                response.direct_failed);
         return response;
     }
 
@@ -781,6 +828,7 @@ class DeviceRelay::Impl {
         bool write;
         Fallback fallback;
         std::shared_ptr<RelayOperationState> state;
+        std::unique_ptr<relay_phase_trace::Requester> trace;
     };
 
     struct Requests {
@@ -934,7 +982,9 @@ class DeviceRelay::Impl {
     // Copies the pieces between this client's slot and their local memory:
     // one batch when the staging has one, else piece by piece.
     static bool copyPieces(DeviceRelayStaging& staging,
-                           const std::vector<Piece>& pieces, bool to_slot) {
+                           const std::vector<Piece>& pieces, bool to_slot,
+                           uint64_t* elapsed_ns = nullptr) {
+        relay_phase_trace::Timer timer(elapsed_ns);
         std::vector<DeviceRelayStaging::CopyPiece> batch;
         batch.reserve(pieces.size());
         for (const auto& piece : pieces) {
@@ -968,39 +1018,44 @@ class DeviceRelay::Impl {
     // is reported to the caller without starting another copy path.
     tl::expected<std::optional<uint64_t>, ErrorCode> serveOneHop(
         SegmentHandle segment, const Request& request,
-        DeviceRelayStaging& staging) {
+        DeviceRelayStaging& staging, relay_phase_trace::Owner& trace) {
 #if defined(USE_HIP) && defined(MC_HIP_HAS_MEMCPY_BATCH)
         if (!options_.one_hop) return std::optional<uint64_t>{};
         auto* hip = dynamic_cast<HipTransport*>(engine_->getTransport("hip"));
         if (!hip) return std::optional<uint64_t>{};
-        // The mapping is made for the current device, the one that copies.
-        if (hipSetDevice(staging.deviceId()) != hipSuccess) {
-            (void)hipGetLastError();
-            return std::optional<uint64_t>{};
-        }
         std::vector<DeviceRelayStaging::CopyPiece> batch;
-        batch.reserve(request.ranges.size());
-        // Held until copyBatch has returned, which is after every copy has
-        // completed: the requester's slot stays mapped even if its segment is
-        // invalidated or registered again meanwhile.
+        // Retain every mapping through copyBatch so cache invalidation cannot
+        // unmap a range while a copy still uses it.
         std::vector<HipTransport::MappedRange> mappings;
-        mappings.reserve(request.ranges.size());
         uint64_t bytes = 0;
-        for (const auto& range : request.ranges) {
-            HipTransport::MappedRange mapped;
-            if (hip->mapRemoteRange(
-                    request.staging_address + range.staging_offset,
-                    range.length, segment, mapped) != 0)
+        {
+            relay_phase_trace::Timer timer(trace.enabled ? &trace.one_hop_map_ns
+                                                         : nullptr);
+            // The mapping is made for the current device, the one that copies.
+            if (hipSetDevice(staging.deviceId()) != hipSuccess) {
+                (void)hipGetLastError();
                 return std::optional<uint64_t>{};
-            void* host = reinterpret_cast<void*>(range.address);
-            void* peer = reinterpret_cast<void*>(mapped.address);
-            mappings.push_back(std::move(mapped));
-            if (request.write)
-                batch.push_back({host, peer, range.length});
-            else
-                batch.push_back({peer, host, range.length});
-            bytes += range.length;
+            }
+            batch.reserve(request.ranges.size());
+            mappings.reserve(request.ranges.size());
+            for (const auto& range : request.ranges) {
+                HipTransport::MappedRange mapped;
+                if (hip->mapRemoteRange(
+                        request.staging_address + range.staging_offset,
+                        range.length, segment, mapped) != 0)
+                    return std::optional<uint64_t>{};
+                void* host = reinterpret_cast<void*>(range.address);
+                void* peer = reinterpret_cast<void*>(mapped.address);
+                mappings.push_back(std::move(mapped));
+                if (request.write)
+                    batch.push_back({host, peer, range.length});
+                else
+                    batch.push_back({peer, host, range.length});
+                bytes += range.length;
+            }
         }
+        relay_phase_trace::Timer timer(trace.enabled ? &trace.one_hop_copy_ns
+                                                     : nullptr);
         if (!staging.copyBatch(batch))
             return tl::unexpected(ErrorCode::TRANSFER_FAIL);
         return std::optional<uint64_t>{bytes};
@@ -1008,6 +1063,7 @@ class DeviceRelay::Impl {
         (void)segment;
         (void)request;
         (void)staging;
+        (void)trace;
         return std::optional<uint64_t>{};
 #endif
     }
@@ -1015,7 +1071,9 @@ class DeviceRelay::Impl {
     // Moves the pieces between this client's slot and the peer's, and
     // returns once the engine has finished with all of them.
     bool runEngine(SegmentHandle segment, const std::vector<Piece>& pieces,
-                   TransferRequest::OpCode opcode) {
+                   TransferRequest::OpCode opcode,
+                   uint64_t* elapsed_ns = nullptr) {
+        relay_phase_trace::Timer timer(elapsed_ns);
         std::vector<TransferRequest> requests;
         requests.reserve(pieces.size());
         for (const auto& piece : pieces) {
@@ -1059,29 +1117,46 @@ class DeviceRelay::Impl {
         return ok;
     }
 
-    Response serve(const Request& request) {
+    Response serve(const Request& request, relay_phase_trace::Owner& trace) {
         // Shared for the whole request: removeRegion waits for it.
-        std::shared_lock regions(regions_mutex_);
-        for (const auto& range : request.ranges) {
-            if (range.length == 0 || !inRegion(range.address, range.length))
-                return {false, "range outside the mounted host segments"};
-            if (range.staging_offset > UINT64_MAX - request.staging_address)
-                return {false, "bad staging offset"};
+        std::shared_lock regions(regions_mutex_, std::defer_lock);
+        {
+            relay_phase_trace::Timer timer(
+                trace.enabled ? &trace.regions_lock_ns : nullptr);
+            regions.lock();
         }
-        // The middle hop runs from here, so this side needs the device link
-        // to the requester as well. Host staging (tests only) has none.
-        if (!options_.host_staging && !relayable(lookup(request.segment)))
-            return {false, "no device link to " + request.segment};
-        // A direct request names buffers of the requester, which have to be
-        // device memory this side reaches. Host staging (tests only) reaches
-        // every registered buffer over the engine.
-        if (request.direct && !options_.host_staging &&
-            !directReachable(request))
-            return {false, "cannot open the requester's buffers", true};
-        const SegmentHandle segment = engine_->openSegment(request.segment);
+        {
+            relay_phase_trace::Timer timer(
+                trace.enabled ? &trace.validate_lookup_ns : nullptr);
+            for (const auto& range : request.ranges) {
+                if (range.length == 0 || !inRegion(range.address, range.length))
+                    return {false, "range outside the mounted host segments"};
+                if (range.staging_offset > UINT64_MAX - request.staging_address)
+                    return {false, "bad staging offset"};
+            }
+            // The middle hop runs from here, so this side needs the device link
+            // to the requester as well. Host staging (tests only) has none.
+            if (!options_.host_staging && !relayable(lookup(request.segment)))
+                return {false, "no device link to " + request.segment};
+            // A direct request names buffers of the requester, which have to be
+            // device memory this side reaches. Host staging (tests only)
+            // reaches every registered buffer over the engine.
+            if (request.direct && !options_.host_staging &&
+                !directReachable(request))
+                return {false, "cannot open the requester's buffers", true};
+        }
+        const SegmentHandle segment = [&] {
+            relay_phase_trace::Timer timer(
+                trace.enabled ? &trace.open_segment_ns : nullptr);
+            return engine_->openSegment(request.segment);
+        }();
         if (segment == static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT))
             return {false, "cannot open segment " + request.segment};
-        const auto slot = inbound_.acquire();
+        const auto slot = [&] {
+            relay_phase_trace::Timer timer(trace.enabled ? &trace.slot_wait_ns
+                                                         : nullptr);
+            return inbound_.acquire();
+        }();
         if (!slot) return {false, "no staging slot"};
         char* const base = slot->base;
         DeviceRelayStaging& staging = *stagings_[slot->device];
@@ -1089,7 +1164,8 @@ class DeviceRelay::Impl {
         // One hop: the host segment straight to or from the requester's slot
         // as mapped here. The slot taken above only picks the device and
         // keeps the number of requests served at once where it was.
-        auto served = serveOneHop(segment, request, staging);
+        if (trace.enabled) trace.device = staging.deviceId();
+        auto served = serveOneHop(segment, request, staging, trace);
         if (!served) {
             // HIP copy failures reach here only after the stream settles.
             // Unknown completion keeps serve and its region guard active.
@@ -1097,6 +1173,10 @@ class DeviceRelay::Impl {
             return {false, "one-hop staging copy failed"};
         }
         if (served->has_value()) {
+            if (trace.enabled) {
+                trace.one_hop = true;
+                ++trace.rounds;
+            }
             inbound_.release(*slot);
             served_bytes_ += **served;
             device_bytes_[slot->device] += **served;
@@ -1110,6 +1190,7 @@ class DeviceRelay::Impl {
         uint64_t done = 0;
         std::vector<Piece> pieces;
         while (response.ok && index < request.ranges.size()) {
+            if (trace.enabled) ++trace.rounds;
             // Requests larger than a slot go through it in several rounds.
             pieces.clear();
             uint64_t used = 0;
@@ -1130,17 +1211,21 @@ class DeviceRelay::Impl {
                 }
             }
             if (request.write) {
-                if (!runEngine(segment, pieces, TransferRequest::READ)) {
+                if (!runEngine(segment, pieces, TransferRequest::READ,
+                               trace.enabled ? &trace.engine_ns : nullptr)) {
                     response = {false, "transfer from the requester failed"};
                     break;
                 }
-                if (!copyPieces(staging, pieces, /*to_slot=*/false))
+                if (!copyPieces(staging, pieces, /*to_slot=*/false,
+                                trace.enabled ? &trace.copy_ns : nullptr))
                     response = {false, "copy to host memory failed"};
             } else {
-                if (!copyPieces(staging, pieces, /*to_slot=*/true))
+                if (!copyPieces(staging, pieces, /*to_slot=*/true,
+                                trace.enabled ? &trace.copy_ns : nullptr))
                     response = {false, "copy from host memory failed"};
                 if (response.ok &&
-                    !runEngine(segment, pieces, TransferRequest::WRITE))
+                    !runEngine(segment, pieces, TransferRequest::WRITE,
+                               trace.enabled ? &trace.engine_ns : nullptr))
                     response = {false, "transfer to the requester failed"};
             }
             bytes += used;
@@ -1276,7 +1361,10 @@ class DeviceRelay::Impl {
     // `direct_refused`, for a direct request: the owner cannot open the
     // buffers it names, and did nothing.
     Outcome call(const std::string& rpc_endpoint, const Request& request,
-                 Clients& clients, bool* direct_refused = nullptr) {
+                 Clients& clients, relay_phase_trace::Round& trace,
+                 bool* direct_refused = nullptr) {
+        relay_phase_trace::RpcTimer timer(trace, request.sequence,
+                                          request.direct);
         auto& client = clients[rpc_endpoint];
         if (!client) {
             client = std::make_unique<coro_rpc::coro_rpc_client>(
@@ -1318,7 +1406,9 @@ class DeviceRelay::Impl {
 
     // After a lost reply: true once the peer confirms the request is not
     // running and will not start.
-    bool fencePeer(const std::string& rpc_endpoint, uint64_t sequence) {
+    bool fencePeer(const std::string& rpc_endpoint, uint64_t sequence,
+                   uint64_t* elapsed_ns = nullptr) {
+        relay_phase_trace::Timer timer(elapsed_ns);
         const auto timeout =
             std::max(options_.rpc_timeout, std::chrono::milliseconds(1000));
         for (int attempt = 0; attempt < 3; ++attempt) {
@@ -1338,19 +1428,25 @@ class DeviceRelay::Impl {
     // has the peer move it, and for a read copies it out again.
     Outcome exchange(const Slot& slot, const std::string& endpoint,
                      const Peer& peer, const Request& request,
-                     const std::vector<Piece>& pieces, Clients& clients) {
+                     const std::vector<Piece>& pieces, Clients& clients,
+                     relay_phase_trace::Round& trace) {
         DeviceRelayStaging& staging = *stagings_[slot.device];
-        if (request.write && !copyPieces(staging, pieces, /*to_slot=*/true))
+        if (request.write &&
+            !copyPieces(staging, pieces, /*to_slot=*/true,
+                        trace.enabled ? &trace.copy_in_ns : nullptr))
             return Outcome::kRedo;
-        Outcome outcome = call(peer.rpc_endpoint, request, clients);
+        Outcome outcome = call(peer.rpc_endpoint, request, clients, trace);
         if (outcome == Outcome::kUnknown &&
-            fencePeer(peer.rpc_endpoint, request.sequence))
+            fencePeer(peer.rpc_endpoint, request.sequence,
+                      trace.enabled ? &trace.fence_ns : nullptr))
             outcome = Outcome::kRedo;
         if (outcome != Outcome::kDone) {
             suspend(endpoint);
             return outcome;
         }
-        if (!request.write && !copyPieces(staging, pieces, /*to_slot=*/false))
+        if (!request.write &&
+            !copyPieces(staging, pieces, /*to_slot=*/false,
+                        trace.enabled ? &trace.copy_out_ns : nullptr))
             return Outcome::kRedo;
         return Outcome::kDone;
     }
@@ -1424,6 +1520,8 @@ class DeviceRelay::Impl {
     std::shared_ptr<Job> plan(Operation op) {
         auto job = std::make_shared<Job>();
         job->op = std::move(op);
+        auto* trace = job->op.trace.get();
+        const auto plan_begin = relay_phase_trace::Now(trace != nullptr);
         const auto& transfers = job->op.transfers;
         job->devices.assign(transfers.size(), -1);
         if (options_.device_source) {
@@ -1475,6 +1573,13 @@ class DeviceRelay::Impl {
         }
         job->bound =
             writesOverlap(transfers, job->op.write) ? 1 : roundsInFlight();
+        if (trace) {
+            trace->plan_done_ns = relay_phase_trace::Now(true);
+            trace->plan_ns =
+                relay_phase_trace::Elapsed(plan_begin, trace->plan_done_ns);
+            trace->rounds_planned = job->rounds.size();
+            trace->bound = job->bound;
+        }
         return job;
     }
 
@@ -1483,20 +1588,24 @@ class DeviceRelay::Impl {
     // `refused` when the peer cannot open them; nothing moved then.
     Outcome directRound(const Job& job, const Round& round,
                         const std::string& endpoint, const Peer& peer,
-                        Clients& clients, bool& refused) {
+                        Clients& clients, bool& refused,
+                        relay_phase_trace::Round& trace) {
         Request request{requester_, ++sequence_, job.op.write, segment_name_,
                         0,          {},          true};
         request.ranges.reserve(round.pieces.size());
         for (const auto& piece : round.pieces)
             request.ranges.push_back({piece.local, piece.remote, piece.length});
-        Outcome outcome = call(peer.rpc_endpoint, request, clients, &refused);
+        Outcome outcome =
+            call(peer.rpc_endpoint, request, clients, trace, &refused);
         if (refused) return Outcome::kRedo;
         if (outcome == Outcome::kUnknown) {
-            outcome =
-                fencePeer(peer.rpc_endpoint, request.sequence)
-                    ? Outcome::kRedo
-                    : settleLostDirect(peer.rpc_endpoint, request.sequence,
-                                       ownerOf(peer.rpc_endpoint));
+            outcome = fencePeer(peer.rpc_endpoint, request.sequence,
+                                trace.enabled ? &trace.fence_ns : nullptr)
+                          ? Outcome::kRedo
+                          : settleLostDirect(
+                                peer.rpc_endpoint, request.sequence,
+                                ownerOf(peer.rpc_endpoint),
+                                trace.enabled ? &trace.fence_ns : nullptr);
         }
         if (outcome != Outcome::kDone) suspend(endpoint);
         return outcome;
@@ -1510,7 +1619,9 @@ class DeviceRelay::Impl {
     // longer counts the owner (its segment unmounted, as once its client's
     // TTL expired), or this relay stops. Only then does it fail (kUnknown).
     Outcome settleLostDirect(const std::string& rpc_endpoint, uint64_t sequence,
-                             const std::string& owner) {
+                             const std::string& owner,
+                             uint64_t* elapsed_ns = nullptr) {
+        relay_phase_trace::Timer timer(elapsed_ns);
         auto delay = kFirstFenceBackoff;
         for (uint64_t attempt = 1;; ++attempt) {
             if (ownerGone(owner)) {
@@ -1567,23 +1678,32 @@ class DeviceRelay::Impl {
     // to its own device while that has a slot free. A direct round also
     // needs the peer's owner name, which its replies carry: the first round
     // to a peer goes through a slot.
-    Outcome runRound(const Job& job, const Round& round, Clients& clients) {
+    Outcome runRound(const Job& job, const Round& round, Clients& clients,
+                     relay_phase_trace::Round& trace) {
+        relay_phase_trace::Timer wall(trace.enabled ? &trace.wall_ns : nullptr);
         const std::string& endpoint = job.op.transfers[round.transfer].endpoint;
-        const CachedPeer known = lookup(endpoint);
+        const CachedPeer known = [&] {
+            relay_phase_trace::Timer timer(trace.enabled ? &trace.lookup_ns
+                                                         : nullptr);
+            return lookup(endpoint);
+        }();
         if (!relayable(known)) return Outcome::kRedo;
         if (round.direct && !known.direct_refused &&
             !ownerOf(known.peer->rpc_endpoint).empty()) {
             bool refused = false;
-            const Outcome outcome = directRound(job, round, endpoint,
-                                                *known.peer, clients, refused);
+            const Outcome outcome = directRound(
+                job, round, endpoint, *known.peer, clients, refused, trace);
             if (!refused) {
                 if (outcome == Outcome::kDone) ++direct_rounds_;
                 return outcome;
             }
             refuseDirect(endpoint);
         }
-        const auto slot =
-            outbound_.acquire(slotDevice(job.devices[round.transfer]));
+        const auto slot = [&] {
+            relay_phase_trace::Timer timer(trace.enabled ? &trace.slot_wait_ns
+                                                         : nullptr);
+            return outbound_.acquire(slotDevice(job.devices[round.transfer]));
+        }();
         if (!slot) return Outcome::kRedo;
         Request request{requester_,
                         ++sequence_,
@@ -1600,8 +1720,8 @@ class DeviceRelay::Impl {
             pieces.push_back(
                 {slot->base + piece.offset, piece.local, 0, piece.length});
         }
-        const Outcome outcome =
-            exchange(*slot, endpoint, *known.peer, request, pieces, clients);
+        const Outcome outcome = exchange(*slot, endpoint, *known.peer, request,
+                                         pieces, clients, trace);
         if (outcome == Outcome::kUnknown) {
             // The peer could not be fenced and may still read or write the
             // slot, so it stays out of use.
@@ -1641,6 +1761,9 @@ class DeviceRelay::Impl {
                     result = ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
                 } else if (job.op.fallback) {
                     ++fallback_ops_;
+                    if (job.op.trace) job.op.trace->fallback = true;
+                    relay_phase_trace::Timer timer(
+                        job.op.trace ? &job.op.trace->fallback_ns : nullptr);
                     result = job.op.fallback();
                 } else {
                     ++failed_ops_;
@@ -1651,7 +1774,13 @@ class DeviceRelay::Impl {
                 ++failed_ops_;
                 break;
         }
-        job.op.state->set_completed(result);
+        job.op.state->set_completed(
+            result, job.op.trace ? &job.op.trace->completed_ns : nullptr);
+        if (job.op.trace) {
+            auto& trace = *job.op.trace;
+            trace.result = static_cast<int>(result);
+            relay_phase_trace::Emit(trace);
+        }
     }
 
     // A round to run, of the oldest operation under way that may start one:
@@ -1661,6 +1790,24 @@ class DeviceRelay::Impl {
             if (job->outcome != Outcome::kDone ||
                 job->next == job->rounds.size() || job->running >= job->bound)
                 continue;
+            if (job->op.trace) {
+                auto& trace = *job->op.trace;
+                if (job->running == 0) {
+                    trace.scheduler_idle_ns += relay_phase_trace::Elapsed(
+                        trace.idle_begin_ns, relay_phase_trace::Now(true));
+                    trace.idle_begin_ns = 0;
+                }
+                if (job->running == 0) ++traced_running_operations_;
+                ++traced_running_rounds_;
+                trace.dispatch_running_operations_max =
+                    std::max<uint64_t>(trace.dispatch_running_operations_max,
+                                       traced_running_operations_);
+                trace.dispatch_running_rounds_max = std::max<uint64_t>(
+                    trace.dispatch_running_rounds_max, traced_running_rounds_);
+                ++trace.rounds_started;
+                trace.peak_concurrent =
+                    std::max<uint64_t>(trace.peak_concurrent, job->running + 1);
+            }
             ++job->running;
             if (job->running > peak_rounds_in_flight_.load())
                 peak_rounds_in_flight_ = job->running;
@@ -1679,9 +1826,24 @@ class DeviceRelay::Impl {
             if (auto [job, index] = takeRound(); job) {
                 lock.unlock();
                 const Round& round = job->rounds[index];
-                const Outcome outcome = runRound(*job, round, clients);
+                relay_phase_trace::Round trace;
+                trace.enabled = job->op.trace != nullptr;
+                const Outcome outcome = runRound(*job, round, clients, trace);
                 ++rounds_;
+                const auto round_return_ns =
+                    relay_phase_trace::Now(trace.enabled);
                 lock.lock();
+                if (trace.enabled)
+                    trace.completion_lock_wait_ns = relay_phase_trace::Elapsed(
+                        round_return_ns, relay_phase_trace::Now(true));
+                if (job->op.trace) {
+                    --traced_running_rounds_;
+                    if (job->running == 1) --traced_running_operations_;
+                    job->op.trace->Add(trace);
+                    ++job->op.trace->rounds_completed;
+                    job->op.trace->rounds_succeeded +=
+                        outcome == Outcome::kDone;
+                }
                 --job->running;
                 if (outcome == Outcome::kDone)
                     job->bytes += round.bytes;
@@ -1690,6 +1852,8 @@ class DeviceRelay::Impl {
                 const bool ended =
                     job->running == 0 && (job->outcome != Outcome::kDone ||
                                           job->next == job->rounds.size());
+                if (!ended && job->running == 0 && job->op.trace)
+                    job->op.trace->idle_begin_ns = relay_phase_trace::Now(true);
                 if (ended) {
                     std::erase(jobs_, job);
                     lock.unlock();
@@ -1703,6 +1867,9 @@ class DeviceRelay::Impl {
             if (!queue_.empty()) {
                 Operation op = std::move(queue_.front());
                 queue_.pop_front();
+                if (op.trace)
+                    op.trace->queue_ns = relay_phase_trace::Elapsed(
+                        op.trace->submit_ns, relay_phase_trace::Now(true));
                 lock.unlock();
                 // Not under the lock: finding the devices of the buffers can
                 // take a while.
@@ -1713,6 +1880,13 @@ class DeviceRelay::Impl {
                     continue;
                 }
                 lock.lock();
+                if (job->op.trace) {
+                    const auto now = relay_phase_trace::Now(true);
+                    job->op.trace->plan_publish_wait_ns =
+                        relay_phase_trace::Elapsed(job->op.trace->plan_done_ns,
+                                                   now);
+                    job->op.trace->idle_begin_ns = now;
+                }
                 jobs_.push_back(std::move(job));
                 queue_cv_.notify_all();
                 continue;
@@ -1759,6 +1933,9 @@ class DeviceRelay::Impl {
     // Operations whose rounds are running, oldest first.
     std::deque<std::shared_ptr<Job>> jobs_;
     bool stopping_ = true;
+    // Diagnostic dispatch state only, under the existing queue mutex.
+    uint64_t traced_running_rounds_ = 0;
+    uint64_t traced_running_operations_ = 0;
     std::vector<std::thread> workers_;
 
     std::unique_ptr<coro_rpc::coro_rpc_server> server_;
