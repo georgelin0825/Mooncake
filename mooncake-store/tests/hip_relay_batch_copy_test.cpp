@@ -185,8 +185,7 @@ class HipRelayBatchCopyTest : public ::testing::Test {
 TEST_F(HipRelayBatchCopyTest, NonblockingStreamOrdersBatchAfterProducerEvent) {
     Copier copier(runtime);
     EXPECT_TRUE(copier.Copy(1, Pieces()));
-    EXPECT_EQ(runtime.CopyStreams(),
-              (std::vector<hipStream_t>(3, reinterpret_cast<hipStream_t>(1))));
+    EXPECT_TRUE(runtime.CopyStreams().empty());
     EXPECT_EQ(
         runtime.Events(),
         (Events{"device 1", "stream " + std::to_string(hipStreamNonBlocking),
