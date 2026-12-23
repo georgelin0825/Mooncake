@@ -1457,7 +1457,7 @@ std::optional<TransferFuture> TransferSubmitter::submitBatch(
             }
         }
         // A relay operation has its own in-flight round bound. Preserve
-        // per-key read concurrency when target grouping reaches this layer.
+        // read concurrency when target grouping reaches this layer.
         // LOCAL_MEMCPY and transfer-engine reads can remain grouped.
         const bool split_relay_reads =
             op_code == TransferRequest::READ &&
@@ -2366,14 +2366,41 @@ std::optional<TransferFuture> TransferSubmitter::submitBatchByPath(
             parts.push_back(std::move(*future));
             return true;
         };
+        const size_t slot_bytes =
+            device_relay_ ? device_relay_->slotBytes() : 0;
         if (op_code == TransferRequest::READ &&
-            path == BatchPath::kDeviceRelay &&
+            path == BatchPath::kDeviceRelay && slot_bytes > 0 &&
             !ReadDestinationsOverlap(group_slices)) {
+            // A slot-sized operation keeps its independent round budget
+            // while amortizing RPCs across small keys. Keep a larger key
+            // whole so its slices retain the relay planner's ordering.
+            std::vector<Replica::Descriptor> part;
+            std::vector<std::vector<Slice>> part_slices;
+            std::string endpoint;
+            uint64_t part_bytes = 0;
+            auto flush = [&] {
+                if (part.empty()) return true;
+                if (!append_part(part, part_slices)) return false;
+                part.clear();
+                part_slices.clear();
+                part_bytes = 0;
+                return true;
+            };
             for (size_t i = 0; i < group.size(); ++i) {
-                const std::vector<Replica::Descriptor> part{group[i]};
-                std::vector<std::vector<Slice>> part_slices{group_slices[i]};
-                if (!append_part(part, part_slices)) return std::nullopt;
+                const auto& handle =
+                    group[i].get_memory_descriptor().buffer_descriptor;
+                if (!part.empty() && (endpoint != handle.transport_endpoint_ ||
+                                      handle.size_ > slot_bytes - part_bytes)) {
+                    if (!flush()) return std::nullopt;
+                }
+                endpoint = handle.transport_endpoint_;
+                part.push_back(group[i]);
+                part_slices.push_back(group_slices[i]);
+                part_bytes += handle.size_;
+                // A full or oversized replica must not absorb the next key.
+                if (part_bytes >= slot_bytes && !flush()) return std::nullopt;
             }
+            if (!flush()) return std::nullopt;
         } else if (!append_part(group, group_slices)) {
             return std::nullopt;
         }

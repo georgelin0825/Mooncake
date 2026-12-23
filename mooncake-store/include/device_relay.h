@@ -330,6 +330,8 @@ class DeviceRelay {
     bool eligible(const std::string& endpoint, uint64_t remote, uint64_t length,
                   const std::vector<Slice>& slices);
     bool strict() const;
+    // Immutable staging-slot capacity used when forming read operations.
+    size_t slotBytes() const;
     // Counts a transfer failed for strict mode, and logs it at a bounded
     // rate.
     void refuse(Refusal reason, const std::string& endpoint);

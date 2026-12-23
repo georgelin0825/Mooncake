@@ -670,6 +670,7 @@ class DeviceRelay::Impl {
     }
 
     bool strict() const { return options_.strict; }
+    size_t slotBytes() const { return options_.slot_bytes; }
 
     void refuse(Refusal reason, const std::string& endpoint) {
         const size_t index = static_cast<size_t>(reason);
@@ -2008,6 +2009,8 @@ bool DeviceRelay::eligible(const std::string& endpoint, uint64_t remote,
 }
 
 bool DeviceRelay::strict() const { return impl_->strict(); }
+
+size_t DeviceRelay::slotBytes() const { return impl_->slotBytes(); }
 
 void DeviceRelay::refuse(Refusal reason, const std::string& endpoint) {
     impl_->refuse(reason, endpoint);
