@@ -26,13 +26,23 @@ room. Where it lands decides how it moves:
 | A host segment of a D owner (D DRAM), any other P buffer, or direct rounds off (the default) | Device relay through a slot: P buffer → P staging slot (a copy on P's GPU) → UALink → D staging slot → D DRAM | 3 | D's DRAM↔HBM DMA |
 | A device segment of a D owner (D HBM) | Transfer Engine, `hip` transport: P HBM ↔ D HBM through the segment's fabric handle | 1 UALink hop | the UALink |
 
-On the target system the expected figures are about 56–60 GB/s per GPU for
-the own-DRAM tier, about 50 GB/s for D DRAM through the relay, and about
-1 TB/s per GPU for D HBM; they set the recommended order below. This change
-has not been measured on GPUs.
+The initial planning estimates were about 56–60 GB/s per GPU for the
+own-DRAM tier, about 50 GB/s for D DRAM through the relay, and about 1 TB/s
+per GPU for D HBM. They informed the recommended order below. Measured
+development configurations are recorded in the next section.
 
 A batch whose replicas sit in several tiers is cut into one batch per path
 (see [Batches](#batches)).
+
+## Measured development configuration
+
+The original bandwidth estimates above are historical planning assumptions.
+The December 24 small-pool tests measured about 251.5 GB/s of combined D DRAM
+GET and PUT traffic across two P requesters. See
+[HIP fabric mapping and Store validation](hip-fabric-mapping-validation.md)
+for the tested build, configuration, measurements, contribution history, and
+remaining validation scope. These measurements do not establish the HBM
+fabric limit or full-capacity model performance.
 
 ## Pieces
 
@@ -84,6 +94,7 @@ regions, and requesters do not relay to a target inside a peer's device
 buffer (a buffer published with a share handle), which the device transport
 reaches directly.
 
+(direct-rounds)=
 ### Direct rounds
 
 When the P buffer is device memory registered with the Transfer Engine under
@@ -190,6 +201,7 @@ Since a segment's name is its client's `local_hostname`, a D tray that lends
 both DRAM and HBM runs them as separate clients (separate processes, or
 separate `local_hostname`s), so that workers can order them.
 
+(batches)=
 ### Batches
 
 `TransferSubmitter::submit_batch` used to send a whole batch one way: all
@@ -205,8 +217,8 @@ submitted as before.
 A cut batch is not atomic. When a part fails, or cannot be submitted, the
 parts already running are waited for before the batch reports the failure,
 so none of them still reads or writes the caller's memory; what they moved
-stays moved (a get's buffers filled in part, a put's replicas written in
-part). The caller sees the failure: a failed put is revoked as any other,
+stays moved (partially filled get buffers, partially written put
+replicas). The caller sees the failure: a failed put is revoked as any other,
 and the buffers of a failed get hold no defined content. A cut batch reports
 its parts' strategy when they agree, else `TRANSFER_ENGINE`. Its replicas
 are routed once, when the batch is cut.
