@@ -178,7 +178,7 @@ class HipTransport : public Transport {
     // what changed to `trace` when it is not null.
     int mapBufferLocked(uint64_t target_id, const BufferDesc& entry,
                         int local_device, MappingPtr& mapping,
-                        std::vector<hip_mapping_trace::Record>* trace,
+                        hip_mapping_trace::Records* trace,
                         int current_device);
 
     void emitMappingTrace(const hip_mapping_trace::Record& record);

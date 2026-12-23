@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <cstdint>
@@ -24,7 +25,9 @@
 // MC_HIP_MAPPING_TRACE=N: HipTransport logs at most N events about its
 // remote mappings: a mapping opened (or failing to open), a device granted
 // access to one (or failing), and a mapping replaced because its peer
-// published a new handle. Cache hits log nothing. Unset, empty, 0 or not a
+// published a new handle. Cache hits log nothing. These lines are written
+// after the remap lock is released (existing error and global trace logs
+// of the open and grant paths are not moved). Unset, empty, 0 or not a
 // whole number turns it off. What is logged is what this process asked HIP
 // for: the device current at import and the devices granted access say
 // nothing about the physical route the copies take.
@@ -39,10 +42,11 @@ inline uint64_t ParseLimit(const char* value) {
     return limit;
 }
 
-// FNV-1a 64 of the published handle string: a short stand-in for the
-// descriptor generation, which changes whenever the peer re-registers.
+// FNV-1a 64 of the published handle string: a short local digest that
+// changes whenever the peer re-registers. Two handles can share a digest; it
+// is not an identity.
 inline uint64_t Digest(const std::string& text) {
-    uint64_t hash = 1469598103934665603ull;
+    uint64_t hash = 14695981039346656037ull;
     for (unsigned char c : text) {
         hash ^= c;
         hash *= 1099511628211ull;
@@ -106,7 +110,25 @@ inline std::string Format(const Record& r) {
     return line;
 }
 
-// Admits at most `limit` events; counts the rest.
+// The records one cache miss can produce (replace, open, grant), held
+// without allocating so that recording never throws under the remap lock.
+class Records {
+   public:
+    void push(const Record& record) noexcept {
+        if (size_ < records_.size()) records_[size_++] = record;
+    }
+    size_t size() const noexcept { return size_; }
+    const Record* begin() const noexcept { return records_.data(); }
+    const Record* end() const noexcept { return records_.data() + size_; }
+
+   private:
+    std::array<Record, 3> records_{};
+    size_t size_ = 0;
+};
+
+// Admits at most `limit` events; counts the rest. Once the budget is spent,
+// HasBudget() turns false and callers stop building records: a miss then
+// costs one atomic increment (CountUntraced), not the record.
 class Limiter {
    public:
     enum class Verdict { kEmit, kFirstDrop, kDrop };
@@ -114,6 +136,17 @@ class Limiter {
     explicit Limiter(uint64_t limit) : limit_(limit) {}
     bool enabled() const { return limit_ > 0; }
     uint64_t limit() const { return limit_; }
+    // Racy by design: a few misses that start together may still build
+    // records after the last line; Admit() keeps the line count exact.
+    bool HasBudget() const {
+        return seen_.load(std::memory_order_relaxed) < limit_;
+    }
+    void CountUntraced() {
+        untraced_.fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t untraced() const {
+        return untraced_.load(std::memory_order_relaxed);
+    }
 
     Verdict Admit() {
         const uint64_t seen = seen_.fetch_add(1, std::memory_order_relaxed);
@@ -129,6 +162,7 @@ class Limiter {
     const uint64_t limit_;
     std::atomic<uint64_t> seen_{0};
     std::atomic<uint64_t> dropped_{0};
+    std::atomic<uint64_t> untraced_{0};
 };
 
 }  // namespace mooncake::hip_mapping_trace

@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace mooncake::hip_mapping_trace {
@@ -21,7 +23,8 @@ TEST(HipMappingTraceTest, LimitParsesWholeNumbersOnly) {
 TEST(HipMappingTraceTest, DigestTracksTheHandle) {
     EXPECT_EQ(Digest("fabric:abc"), Digest("fabric:abc"));
     EXPECT_NE(Digest("fabric:abc"), Digest("fabric:abd"));
-    EXPECT_EQ(Digest(""), 1469598103934665603ull);
+    EXPECT_EQ(Digest(""), 14695981039346656037ull);  // FNV-1a 64 basis
+    EXPECT_EQ(Digest("a"), 0xaf63dc4c8601ec8cull);  // published test vector
 }
 
 TEST(HipMappingTraceTest, FormatCarriesEveryField) {
@@ -100,6 +103,35 @@ TEST(HipMappingTraceTest, LimiterCountsExactlyUnderContention) {
     EXPECT_EQ(emitted.load(), 100);
     EXPECT_EQ(first.load(), 1);
     EXPECT_EQ(limiter.dropped(), 8000u - 100u);
+}
+
+TEST(HipMappingTraceTest, RecordsHoldThreeWithoutAllocating) {
+    static_assert(std::is_trivially_copyable_v<Record>);
+    static_assert(noexcept(std::declval<Records&>().push(Record{})));
+    Records records;
+    for (int i = 0; i < 5; ++i) {
+        Record r;
+        r.rc = i;
+        records.push(r);
+    }
+    ASSERT_EQ(records.size(), 3u);
+    int expected = 0;
+    for (const auto& r : records) EXPECT_EQ(r.rc, expected++);
+}
+
+TEST(HipMappingTraceTest, BudgetEndsRecordBuildingAndCountsLaterMisses) {
+    Limiter limiter(2);
+    EXPECT_TRUE(limiter.HasBudget());
+    limiter.Admit();
+    EXPECT_TRUE(limiter.HasBudget());
+    limiter.Admit();
+    EXPECT_FALSE(limiter.HasBudget());
+    limiter.CountUntraced();
+    limiter.CountUntraced();
+    EXPECT_EQ(limiter.untraced(), 2u);
+    EXPECT_EQ(limiter.dropped(), 0u);
+    Limiter off(0);
+    EXPECT_FALSE(off.HasBudget());
 }
 
 }  // namespace

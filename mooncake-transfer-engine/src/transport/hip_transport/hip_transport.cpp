@@ -747,9 +747,11 @@ HipTransport::~HipTransport() {
                 removeLocalIpcExport(base, published.ipc_export);
         }
     }
-    if (mapping_trace_.dropped() > 0) {
+    if (mapping_trace_.dropped() > 0 || mapping_trace_.untraced() > 0) {
         LOG(INFO) << "HipTransport mapping trace: " << mapping_trace_.dropped()
-                  << " event(s) dropped over limit " << mapping_trace_.limit();
+                  << " event(s) dropped over limit " << mapping_trace_.limit()
+                  << ", " << mapping_trace_.untraced()
+                  << " later miss(es) not traced";
     }
     RWSpinlock::WriteGuard guard(remap_lock_);
     remap_entries_.clear();
@@ -1536,7 +1538,7 @@ int HipTransport::mapBuffer(uint64_t target_id, const BufferDesc& entry,
     {
         RWSpinlock::ReadGuard guard(remap_lock_);
         auto it = remap_entries_.find(key);
-        if (it != remap_entries_.end() &&
+        if (it != remap_entries_.end() && it->second &&
             it->second->shm_name == entry.shm_name &&
             it->second->hasAccess(local_device)) {
             mapping = it->second;
@@ -1552,8 +1554,12 @@ int HipTransport::mapBuffer(uint64_t target_id, const BufferDesc& entry,
         return 0;
     }
 
-    std::vector<hip_mapping_trace::Record> trace;
-    const bool tracing = mapping_trace_.enabled();
+    hip_mapping_trace::Records trace;
+    bool tracing = false;
+    if (mapping_trace_.enabled()) {
+        tracing = mapping_trace_.HasBudget();
+        if (!tracing) mapping_trace_.CountUntraced();
+    }
     int current_device = -1;
     if (tracing && hipGetDevice(&current_device) != hipSuccess) {
         (void)hipGetLastError();
@@ -1571,7 +1577,7 @@ int HipTransport::mapBuffer(uint64_t target_id, const BufferDesc& entry,
 
 int HipTransport::mapBufferLocked(
     uint64_t target_id, const BufferDesc& entry, int local_device,
-    MappingPtr& mapping, std::vector<hip_mapping_trace::Record>* trace,
+    MappingPtr& mapping, hip_mapping_trace::Records* trace,
     int current_device) {
     const auto key = std::make_pair(target_id, entry.addr);
     auto record = [&](hip_mapping_trace::Event event, int rc,
@@ -1601,27 +1607,39 @@ int HipTransport::mapBufferLocked(
         if (trace) {
             auto r = record(hip_mapping_trace::Event::kReplace, 0, slot.get());
             r.old_generation = hip_mapping_trace::Digest(slot->shm_name);
-            trace->push_back(r);
+            trace->push(r);
         }
         slot.reset();
     }
     if (!slot) {
         MappingPtr opened;
-        const auto start = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point start;
+        if (trace) start = std::chrono::steady_clock::now();
         int rc = openMapping(entry, local_device, opened);
+        if (rc) {
+            remap_entries_.erase(key);
+        } else {
+            slot = std::move(opened);
+        }
         if (trace) {
             auto r = record(hip_mapping_trace::Event::kOpen, rc,
-                            rc ? nullptr : opened.get());
+                            rc ? nullptr : slot.get());
+            if (rc) {
+                // Name what the handle was, or say it could not be decoded.
+                hip_share::Descriptor share;
+                if (hip_share::decodeFromShmName(entry.shm_name, share)) {
+                    r.kind = hip_share::kindName(share.kind);
+                    r.chunks = static_cast<uint32_t>(share.chunks.size());
+                } else {
+                    r.kind = "undecodable";
+                }
+            }
             r.open_ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - start)
                             .count();
-            trace->push_back(r);
+            trace->push(r);
         }
-        if (rc) {
-            remap_entries_.erase(key);
-            return rc;
-        }
-        slot = std::move(opened);
+        if (rc) return rc;
     }
     const bool had_access = slot->hasAccess(local_device);
     auto grant = trace && !had_access
@@ -1632,7 +1650,7 @@ int HipTransport::mapBufferLocked(
         grant.rc = rc;
         grant.mask_after = slot->access_mask;
         grant.all_after = slot->all_access;
-        trace->push_back(grant);
+        trace->push(grant);
     }
     if (rc) return rc;
     mapping = slot;
