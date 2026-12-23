@@ -413,6 +413,18 @@ class HipRelayStaging final : public DeviceRelayStaging {
     // Requester copies and direct requests keep their existing ordering.
     bool copyOwnerOneHop(const std::vector<CopyPiece>& pieces,
                          bool buffers_ready_opt_in, bool direct) {
+        // Record each observed combination once per worker, outside its copy.
+        // The local mask avoids a shared atomic on every relay round.
+        thread_local unsigned int reported = 0;
+        const unsigned int bit =
+            1u << ((buffers_ready_opt_in ? 2 : 0) | (direct ? 1 : 0));
+        if (!(reported & bit)) {
+            reported |= bit;
+            LOG(INFO) << "HIP relay owner copy buffers_ready_opt_in="
+                      << buffers_ready_opt_in << " direct=" << direct
+                      << " effective_ready="
+                      << (buffers_ready_opt_in && !direct);
+        }
         return ThreadRelayBatchCopier().CopyOwnerOneHop(
             device_id_, pieces, buffers_ready_opt_in, direct);
     }
