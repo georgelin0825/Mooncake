@@ -725,6 +725,17 @@ HipTransport::HipTransport()
 #endif
       stream_pool_(getNumStreams()),
       event_pool_(getNumEvents()) {
+#ifdef MC_HIP_HAS_MEMCPY_D2D_NOCU
+    constexpr bool d2d_nocu_supported = true;
+#else
+    constexpr bool d2d_nocu_supported = false;
+#endif
+    memcpy_d2d_nocu_ = globalConfig().hip_d2d_nocu && d2d_nocu_supported;
+    if (globalConfig().hip_d2d_nocu && !d2d_nocu_supported) {
+        LOG(WARNING) << "HipTransport requested MC_HIP_D2D_NOCU but the HIP "
+                        "headers lack hipMemcpyDeviceToDeviceNoCU, keeping "
+                        "the default copy kind";
+    }
     fabric_per_device_ = envFlag("MC_HIP_FABRIC_PER_DEVICE_MAPPING");
     if (fabric_per_device_)
         LOG(INFO) << "HipTransport: fabric buffers are mapped once per "
@@ -740,7 +751,12 @@ HipTransport::HipTransport()
     LOG(INFO) << "HipTransport: devices=" << num_devices_
               << " posix_fd=" << use_fabric_mem_ << " fabric_export="
               << (fabric_export_ && deviceSupportsFabric(0))
-              << " memcpy_batch=" << memcpy_batch_ << " vpod="
+              << " memcpy_batch=" << memcpy_batch_
+              << " d2d_nocu_requested=" << globalConfig().hip_d2d_nocu
+              << " d2d_nocu=" << memcpy_d2d_nocu_
+              << " d2d_nocu_supported=" << d2d_nocu_supported
+              << " d2d_nocu_bypasses_batch="
+              << (memcpy_batch_ && memcpy_d2d_nocu_) << " vpod="
               << (vpod.valid ? std::to_string(vpod.vpod_id) + "@" +
                                    (vpod.ppod_id.empty() ? "*" : vpod.ppod_id) +
                                    " (" + vpod.source + ")"
@@ -978,7 +994,9 @@ Status HipTransport::submitDeviceCopies(int device_id,
 #ifdef MC_HIP_HAS_MEMCPY_BATCH
     std::vector<Prepared*> batched;
     for (Prepared* p : items) {
-        (memcpy_batch_ && p->device_to_device ? batched : singles).push_back(p);
+        (memcpy_batch_ && p->device_to_device && !memcpy_d2d_nocu_ ? batched
+                                                                   : singles)
+            .push_back(p);
     }
     if (batched.size() == 1) singles.push_back(batched[0]);
     std::vector<void*> dsts, srcs;
@@ -1023,8 +1041,14 @@ Status HipTransport::submitDeviceCopies(int device_id,
 
     Status status = Status::OK();
     for (Prepared* p : singles) {
-        hipError_t err = hipMemcpyAsync(p->dst, p->src, p->slice->length,
-                                        hipMemcpyDefault, stream);
+        hipMemcpyKind copy_kind = hipMemcpyDefault;
+#ifdef MC_HIP_HAS_MEMCPY_D2D_NOCU
+        if (memcpy_d2d_nocu_ && p->device_to_device) {
+            copy_kind = hipMemcpyDeviceToDeviceNoCU;
+        }
+#endif
+        hipError_t err =
+            hipMemcpyAsync(p->dst, p->src, p->slice->length, copy_kind, stream);
         if (checkHip(err, "HipTransport: hipMemcpyAsync failed")) {
             posted.push_back(p);
         } else {

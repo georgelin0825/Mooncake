@@ -3673,3 +3673,27 @@ Disabling batching preserves source ordering and completion waits. A refused
 piece stops further submission, and previously submitted pieces are drained
 before the call returns. Unknown completion keeps buffers and slots held.
 The per-call `source_ready` contract continues to apply independently.
+
+### HIP device-to-device copy kind
+
+`MC_HIP_D2D_NOCU` is an opt-in Transfer Engine setting. It defaults to `0` and
+accepts `0`, `1`, `false`, or `true`. Boolean words are case-insensitive. Invalid
+values produce a warning and preserve the current setting.
+
+When enabled, HipTransport copies already classified as device-to-device use
+`hipMemcpyDeviceToDeviceNoCU`. This includes HBM buffers accessed through fabric
+imports. Host-to-device and device-to-host copies retain `hipMemcpyDefault`.
+Device-to-device copies bypass `hipMemcpyBatchAsync` while this option is active,
+including when `MC_HIP_MEMCPY_BATCH` is enabled. Stream selection, event
+completion, source ordering, and mapping ownership remain unchanged. The Store
+device relay has its own copy implementation and is unaffected by this option.
+
+CMake checks for the public NoCU enum in the installed HIP headers. Older headers
+continue to build. Requesting NoCU in such a build produces a warning and keeps
+the default copy kind. The HipTransport startup log reports `d2d_nocu_requested`,
+`d2d_nocu`, `d2d_nocu_supported`, and `d2d_nocu_bypasses_batch`.
+
+The setting is read through `GlobalConfig` when the transport is constructed.
+NoCU performance and fabric behavior depend on the runtime and system. A raw
+copy comparison does not establish an application performance gain or payload
+correctness.

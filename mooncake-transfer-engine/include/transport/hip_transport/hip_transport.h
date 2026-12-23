@@ -137,7 +137,7 @@ class HipTransport : public Transport {
 
     // Enqueue one device's copies on one stream (hipMemcpyBatchAsync for the
     // device-to-device ones, hipMemcpyAsync for the rest), followed by one
-    // event.
+    // event. NoCU device copies use hipMemcpyAsync and bypass batching.
     // Slices that could not be enqueued are failed and reported in the
     // returned status; the others stay tracked by the event.
     Status submitDeviceCopies(int device_id,
@@ -215,6 +215,7 @@ class HipTransport : public Transport {
     bool access_all_devices_;
     int num_devices_ = 0;
     bool memcpy_batch_;
+    bool memcpy_d2d_nocu_ = false;
     bool fabric_per_device_ = false;
 
     std::mutex register_mutex_;

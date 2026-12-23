@@ -207,6 +207,9 @@ struct GlobalConfig {
     // so that amdgpu before 6.19.14 does not charge it to KFD free VRAM twice.
     // Set via MC_HIP_KFD_PIN_FIX=0|1|force.
     HipKfdPinFix hip_kfd_pin_fix = HipKfdPinFix::PROBE;
+    // Use the HIP NoCU copy kind for device-to-device HipTransport copies.
+    // Set via MC_HIP_D2D_NOCU. Disabled by default.
+    bool hip_d2d_nocu = false;
     size_t eic_max_block_size = 64UL * 1024 * 1024;
     EndpointStoreType endpoint_store_type = EndpointStoreType::SIEVE;
     int ib_traffic_class = -1;

@@ -817,6 +817,10 @@ void loadGlobalConfig(GlobalConfig& config) {
     parseNicSelectionEnv("MC_EFA_NIC_SELECTION", config.efa_nic_selection);
     parseNicSelectionEnv("MC_RDMA_NIC_SELECTION", config.rdma_nic_selection);
 
+    if (const char* value = std::getenv("MC_HIP_D2D_NOCU")) {
+        parseBoolConfigEnv(value, "MC_HIP_D2D_NOCU", config.hip_d2d_nocu);
+    }
+
     if (const char* value = std::getenv("MC_HIP_KFD_PIN_FIX")) {
         const auto parsed = TryParseBool(value);
         if (strcasecmp(value, "force") == 0) {

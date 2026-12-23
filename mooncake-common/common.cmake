@@ -649,6 +649,22 @@ if(USE_HIP)
     message(STATUS "HIP batched memcpy is enabled")
   endif()
 
+  set(CMAKE_REQUIRED_INCLUDES ${HIP_INCLUDE_DIRS})
+  set(CMAKE_REQUIRED_DEFINITIONS -D__HIP_PLATFORM_AMD__)
+  check_cxx_source_compiles(
+    "#include <hip/hip_runtime_api.h>
+    int main() {
+      hipMemcpyKind kind = hipMemcpyDeviceToDeviceNoCU;
+      return static_cast<int>(kind);
+    }"
+    MC_HIP_HAS_MEMCPY_D2D_NOCU)
+  unset(CMAKE_REQUIRED_INCLUDES)
+  unset(CMAKE_REQUIRED_DEFINITIONS)
+  if(MC_HIP_HAS_MEMCPY_D2D_NOCU)
+    add_compile_definitions(MC_HIP_HAS_MEMCPY_D2D_NOCU)
+    message(STATUS "HIP device-to-device NoCU copy kind is available")
+  endif()
+
   find_program(HIPIFY_PERL_EXECUTABLE hipify-perl)
   if(NOT HIPIFY_PERL_EXECUTABLE)
     message(

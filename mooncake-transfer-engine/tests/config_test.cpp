@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <strings.h>
 
 #include <atomic>
 #include <chrono>
@@ -28,6 +29,37 @@
 
 namespace mooncake {
 namespace {
+
+class HipD2DNoCuConfigTest : public ::testing::Test {
+   protected:
+    void TearDown() override { ::unsetenv("MC_HIP_D2D_NOCU"); }
+};
+
+TEST_F(HipD2DNoCuConfigTest, DefaultsOffAndParsesBoolean) {
+    ::unsetenv("MC_HIP_D2D_NOCU");
+    GlobalConfig defaults;
+    loadGlobalConfig(defaults);
+    EXPECT_FALSE(defaults.hip_d2d_nocu);
+    for (const char* value : {"1", "true", "TRUE", "0", "false", "FALSE"}) {
+        ASSERT_EQ(::setenv("MC_HIP_D2D_NOCU", value, 1), 0);
+        GlobalConfig config;
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.hip_d2d_nocu,
+                  std::string(value) == "1" || strcasecmp(value, "true") == 0);
+    }
+}
+
+TEST_F(HipD2DNoCuConfigTest, InvalidValuePreservesExistingSetting) {
+    for (const char* value : {"", "2", "-1", "yes", "truex"}) {
+        for (bool previous : {false, true}) {
+            ASSERT_EQ(::setenv("MC_HIP_D2D_NOCU", value, 1), 0);
+            GlobalConfig config;
+            config.hip_d2d_nocu = previous;
+            loadGlobalConfig(config);
+            EXPECT_EQ(config.hip_d2d_nocu, previous);
+        }
+    }
+}
 
 class IbTimeoutEnvTest : public ::testing::Test {
    protected:
