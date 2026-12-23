@@ -2385,9 +2385,12 @@ std::optional<TransferFuture> TransferSubmitter::submitDeviceRelay(
                                        std::move(fallback));
     if (!state) {
         // The relay creates its state before checking whether its queue
-        // stopped. No worker owns that rejected state. The caller can still try
-        // TE.
+        // stopped. No worker owns that rejected state. Strict mode must also
+        // refuse a stop between routing and submission.
         if (trace) trace->Unbind();
+        if (device_relay_->strict())
+            return refusedTransfer(store::DeviceRelayRefusal::kRelayStopped,
+                                   parts.front().handle->transport_endpoint_);
         return std::nullopt;
     }
     return TransferFuture(std::move(state));

@@ -20,8 +20,10 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <thread>
+#include <tuple>
 
 #include <gtest/gtest.h>
 
@@ -67,6 +69,7 @@ class GatedStaging final : public DeviceRelayStaging {
         return !fail_copies && memory_->copyOut(local, staging, length);
     }
     bool isHostMemory(const void* address) const override {
+        if (on_host_check) on_host_check();
         const char* begin = static_cast<const char*>(device_address);
         const char* at = static_cast<const char*>(address);
         return !begin || at < begin || at >= begin + device_length;
@@ -116,6 +119,7 @@ class GatedStaging final : public DeviceRelayStaging {
     size_t device_length = 1;
     int32_t device_of_buffer = 0;
     std::atomic<int> device_copies{0};
+    std::function<void()> on_host_check;
 
    private:
     std::unique_ptr<DeviceRelayStaging> memory_;
@@ -1395,6 +1399,70 @@ TEST_F(DeviceRelaySubmitterTest, RejectedTransferFinishesOnTheEngine) {
     EXPECT_EQ(back, data);
     EXPECT_EQ(owner.relay->stats().rejected_requests, rejected);
 }
+
+class DeviceRelayStoppedSubmitterTest
+    : public DeviceRelaySubmitterTest,
+      public ::testing::WithParamInterface<
+          std::tuple<bool, bool, TransferRequest::OpCode>> {};
+
+TEST_P(DeviceRelayStoppedSubmitterTest, StopAfterRoutingRespectsStrictMode) {
+    const auto [strict, batch, opcode] = GetParam();
+    DeviceRelayOptions options;
+    options.strict = strict;
+    startSubmitter(options);
+    ASSERT_FALSE(HasFatalFailure());
+
+    auto data = pattern(4096, 71);
+    const auto expected = data;
+    if (opcode == TransferRequest::READ) {
+        std::memcpy(owner.region, data.data(), data.size());
+        std::fill(data.begin(), data.end(), 0);
+    }
+    // The last eligibility check runs after the route has checked whether
+    // the relay is stopped. Stop here to reject submission deterministically.
+    int host_checks = 0;
+    requester.staging->on_host_check = [&] {
+        if (++host_checks == (batch ? 2 : 1)) requester.relay->stop();
+    };
+
+    std::optional<TransferFuture> future;
+    if (batch) {
+        std::vector<Replica::Descriptor> replicas{
+            replica(0, data.size() / 2),
+            replica(data.size() / 2, data.size() / 2)};
+        std::vector<std::vector<Slice>> slices{
+            {{data.data(), data.size() / 2}},
+            {{data.data() + data.size() / 2, data.size() / 2}}};
+        future = submitter->submit_batch(replicas, slices, opcode);
+    } else {
+        std::vector<Slice> slices{{data.data(), data.size()}};
+        future = submitter->submit(replica(0, data.size()), slices, opcode);
+    }
+    requester.staging->on_host_check = {};
+    EXPECT_EQ(host_checks, batch ? 2 : 1);
+    ASSERT_TRUE(future);
+    EXPECT_EQ(future->strategy(), strict ? TransferStrategy::DEVICE_RELAY
+                                         : TransferStrategy::TRANSFER_ENGINE);
+    EXPECT_EQ(future->get(),
+              strict ? ErrorCode::UNAVAILABLE_IN_CURRENT_MODE : ErrorCode::OK);
+    const auto* destination =
+        opcode == TransferRequest::READ ? data.data() : owner.region;
+    if (strict) {
+        EXPECT_TRUE(std::all_of(destination, destination + data.size(),
+                                [](char byte) { return byte == 0; }));
+        EXPECT_EQ(requester.relay->stats().refused.relay_stopped, 1u);
+    } else {
+        EXPECT_EQ(std::memcmp(destination, expected.data(), data.size()), 0);
+    }
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 0u);
+    EXPECT_EQ(owner.relay->stats().served_requests, 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ReadWriteSingleAndBatch, DeviceRelayStoppedSubmitterTest,
+    ::testing::Combine(::testing::Bool(), ::testing::Bool(),
+                       ::testing::Values(TransferRequest::READ,
+                                         TransferRequest::WRITE)));
 
 // Tiered placement spreads the replicas of one batch: this client's own
 // segment, a host segment of the peer, device memory of the peer. Each part
