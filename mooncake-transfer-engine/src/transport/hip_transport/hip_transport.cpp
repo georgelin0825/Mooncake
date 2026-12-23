@@ -541,6 +541,13 @@ static size_t fabricMapAlignment() {
 }
 #endif
 
+// Whether a published handle is a fabric handle (decodes the descriptor).
+static bool isFabricShmName(const std::string& shm_name) {
+    hip_share::Descriptor share;
+    return hip_share::decodeFromShmName(shm_name, share) &&
+           share.kind == hip_share::Kind::kFabric;
+}
+
 // Maps every chunk of a fabric export into one contiguous VA range.
 static int importFabric(const hip_share::Descriptor& share, uint64_t length,
                         void** base_out) {
@@ -718,6 +725,10 @@ HipTransport::HipTransport()
 #endif
       stream_pool_(getNumStreams()),
       event_pool_(getNumEvents()) {
+    fabric_per_device_ = envFlag("MC_HIP_FABRIC_PER_DEVICE_MAPPING");
+    if (fabric_per_device_)
+        LOG(INFO) << "HipTransport: fabric buffers are mapped once per "
+                     "local device (MC_HIP_FABRIC_PER_DEVICE_MAPPING)";
     if (!checkHip(hipGetDeviceCount(&num_devices_),
                   "HipTransport: hipGetDeviceCount failed")) {
         num_devices_ = 0;
@@ -755,6 +766,7 @@ HipTransport::~HipTransport() {
     }
     RWSpinlock::WriteGuard guard(remap_lock_);
     remap_entries_.clear();
+    fabric_device_entries_.clear();
 }
 
 int HipTransport::install(std::string& local_server_name,
@@ -1544,12 +1556,42 @@ int HipTransport::mapBuffer(uint64_t target_id, const BufferDesc& entry,
             mapping = it->second;
             return 0;
         }
+        if (fabric_per_device_) {
+            auto group = fabric_device_entries_.find(key);
+            if (group != fabric_device_entries_.end() &&
+                group->second.shm_name == entry.shm_name &&
+                group->second.length == entry.length &&
+                local_device >= 0 &&
+                static_cast<size_t>(local_device) <
+                    group->second.by_device.size()) {
+                const auto& slot = group->second.by_device[local_device];
+                if (slot && slot->hasAccess(local_device)) {
+                    mapping = slot;
+                    return 0;
+                }
+            }
+        }
     }
 
     // Exported by this process: copy to it directly. Never cached, so once
     // its owner unregisters it or is destroyed, the next transfer misses
     // here and fails to open the handle below.
     if (isLocalIpcExport(entry.addr, entry.shm_name)) {
+        if (fabric_per_device_) {
+            // A remote generation can be replaced by a same-process export.
+            // It remains uncached, while stale imported generations expire.
+            RWSpinlock::WriteGuard guard(remap_lock_);
+            auto group = fabric_device_entries_.find(key);
+            if (group != fabric_device_entries_.end() &&
+                (group->second.shm_name != entry.shm_name ||
+                 group->second.length != entry.length))
+                fabric_device_entries_.erase(group);
+            auto shared = remap_entries_.find(key);
+            if (shared != remap_entries_.end() &&
+                (!shared->second || shared->second->shm_name != entry.shm_name ||
+                 shared->second->length != entry.length))
+                remap_entries_.erase(shared);
+        }
         mapping.reset();
         return 0;
     }
@@ -1621,61 +1663,134 @@ int HipTransport::mapBufferLocked(
         }
         return r;
     };
-    auto& slot = remap_entries_[key];
-    // A changed handle means the peer re-registered the range; in-flight
-    // users keep the old mapping alive through their shared_ptr.
-    if (slot && slot->shm_name != entry.shm_name) {
-        if (trace) {
-            auto r = record(hip_mapping_trace::Event::kReplace, 0, slot.get());
-            r.old_generation = hip_mapping_trace::Digest(slot->shm_name);
-            trace->push(r);
-        }
-        slot.reset();
-    }
-    if (!slot) {
-        MappingPtr opened;
-        std::chrono::steady_clock::time_point start;
-        if (trace) start = std::chrono::steady_clock::now();
-        int rc = openMapping(entry, local_device, opened);
-        if (rc) {
-            remap_entries_.erase(key);
-        } else {
-            slot = std::move(opened);
-        }
-        if (trace) {
-            auto r = record(hip_mapping_trace::Event::kOpen, rc,
-                            rc ? nullptr : slot.get());
-            if (rc) {
-                // Name what the handle was, or say it could not be decoded.
-                hip_share::Descriptor share;
-                if (hip_share::decodeFromShmName(entry.shm_name, share)) {
-                    r.kind = hip_share::kindName(share.kind);
-                    r.chunks = static_cast<uint32_t>(share.chunks.size());
-                } else {
-                    r.kind = "undecodable";
-                }
+    // Opens (when empty) and grants `slot` for local_device. drop_slot runs
+    // when the open fails. import_on_local makes local_device current for
+    // the import.
+    auto serve = [&](MappingPtr& slot, auto&& drop_slot,
+                     bool import_on_local) -> int {
+        // A changed handle means the peer re-registered the range; in-flight
+        // users keep the old mapping alive through their shared_ptr.
+        if (slot && slot->shm_name != entry.shm_name) {
+            if (trace) {
+                auto r = record(hip_mapping_trace::Event::kReplace, 0, slot.get());
+                r.old_generation = hip_mapping_trace::Digest(slot->shm_name);
+                trace->push(r);
             }
-            r.open_ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - start)
-                            .count();
-            trace->push(r);
+            slot.reset();
+        }
+        if (!slot) {
+            MappingPtr opened;
+            std::chrono::steady_clock::time_point start;
+            if (trace) start = std::chrono::steady_clock::now();
+            int rc;
+            if (import_on_local) {
+                HipDeviceGuard device_guard(local_device);
+                if (device_guard.set_ok()) {
+                    rc = openMapping(entry, local_device, opened);
+                } else {
+                    (void)hipGetLastError();
+                    LOG(ERROR) << "HipTransport: cannot select device "
+                               << local_device << " to import a fabric buffer";
+                    rc = ERR_INVALID_ARGUMENT;
+                }
+            } else {
+                rc = openMapping(entry, local_device, opened);
+            }
+            if (rc) {
+                drop_slot();
+            } else {
+                slot = std::move(opened);
+            }
+            if (trace) {
+                auto r = record(hip_mapping_trace::Event::kOpen, rc,
+                                rc ? nullptr : slot.get());
+                if (rc) {
+                    // Name what the handle was, or say it could not be decoded.
+                    hip_share::Descriptor share;
+                    if (hip_share::decodeFromShmName(entry.shm_name, share)) {
+                        r.kind = hip_share::kindName(share.kind);
+                        r.chunks = static_cast<uint32_t>(share.chunks.size());
+                    } else {
+                        r.kind = "undecodable";
+                    }
+                }
+                r.open_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+                trace->push(r);
+            }
+            if (rc) return rc;
+        }
+        const bool had_access = slot->hasAccess(local_device);
+        auto grant = trace && !had_access
+                         ? record(hip_mapping_trace::Event::kGrant, 0, slot.get())
+                         : hip_mapping_trace::Record{};
+        int rc = grantAccess(*slot, local_device);
+        if (trace && !had_access) {
+            grant.rc = rc;
+            grant.mask_after = slot->access_mask;
+            grant.all_after = slot->all_access;
+            trace->push(grant);
         }
         if (rc) return rc;
+        mapping = slot;
+        return 0;
+    };
+
+    const bool per_device_fabric =
+        fabric_per_device_ && isFabricShmName(entry.shm_name);
+    if (per_device_fabric &&
+        (local_device < 0 || local_device >= num_devices_)) {
+        LOG(ERROR) << "HipTransport: no device " << local_device
+                   << " for a per-device fabric mapping";
+        return ERR_INVALID_ARGUMENT;
     }
-    const bool had_access = slot->hasAccess(local_device);
-    auto grant = trace && !had_access
-                     ? record(hip_mapping_trace::Event::kGrant, 0, slot.get())
-                     : hip_mapping_trace::Record{};
-    int rc = grantAccess(*slot, local_device);
-    if (trace && !had_access) {
-        grant.rc = rc;
-        grant.mask_after = slot->access_mask;
-        grant.all_after = slot->all_access;
-        trace->push(grant);
+    if (fabric_per_device_) {
+        // One generation for this target/base across both cache types.
+        // Coalesce replacement observation so open and grant still fit the
+        // fixed three-record buffer even when every device held the old VA.
+        bool replacement_recorded = false;
+        auto replaced = [&](const MappingPtr& old) {
+            if (!old || !trace || replacement_recorded) return;
+            auto r = record(hip_mapping_trace::Event::kReplace, 0, old.get());
+            r.old_generation = hip_mapping_trace::Digest(old->shm_name);
+            trace->push(r);
+            replacement_recorded = true;
+        };
+        auto shared = remap_entries_.find(key);
+        if (shared != remap_entries_.end() && shared->second &&
+            (shared->second->shm_name != entry.shm_name ||
+             shared->second->length != entry.length)) {
+            replaced(shared->second);
+            remap_entries_.erase(shared);
+        }
+        auto group = fabric_device_entries_.find(key);
+        if (group != fabric_device_entries_.end() &&
+            (group->second.shm_name != entry.shm_name ||
+             group->second.length != entry.length)) {
+            for (const auto& old : group->second.by_device) replaced(old);
+            fabric_device_entries_.erase(group);
+        }
     }
-    if (rc) return rc;
-    mapping = slot;
-    return 0;
+    if (per_device_fabric) {
+        // One mapping per local device, imported with that device current.
+        // A new handle for the range drops every device's mapping; in-flight
+        // users keep theirs through their shared_ptr.
+        auto& group = fabric_device_entries_[key];
+        group.shm_name = entry.shm_name;
+        group.length = entry.length;
+        if (group.by_device.size() < static_cast<size_t>(num_devices_))
+            group.by_device.resize(num_devices_);
+        auto drop = [&] {
+            group.by_device[local_device].reset();
+            for (const auto& other : group.by_device)
+                if (other) return;
+            fabric_device_entries_.erase(key);
+        };
+        return serve(group.by_device[local_device], drop, true);
+    }
+    auto& slot = remap_entries_[key];
+    return serve(slot, [&] { remap_entries_.erase(key); }, false);
 }
 
 void HipTransport::emitMappingTrace(const hip_mapping_trace::Record& record) {
@@ -1797,6 +1912,13 @@ void HipTransport::invalidateSegment(SegmentID segment_id) {
     for (auto it = remap_entries_.begin(); it != remap_entries_.end();) {
         if (it->first.first == segment_id)
             it = remap_entries_.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = fabric_device_entries_.begin();
+         it != fabric_device_entries_.end();) {
+        if (it->first.first == segment_id)
+            it = fabric_device_entries_.erase(it);
         else
             ++it;
     }

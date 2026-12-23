@@ -198,6 +198,16 @@ class HipTransport : public Transport {
 
     std::unordered_map<std::pair<uint64_t, uint64_t>, MappingPtr, PairHash>
         remap_entries_;
+    // MC_HIP_FABRIC_PER_DEVICE_MAPPING: fabric buffers keep one mapping per
+    // local device, each imported with that device current. All of a
+    // range's mappings are dropped together when its handle changes.
+    struct DeviceMappings {
+        std::string shm_name;
+        uint64_t length = 0;
+        std::vector<MappingPtr> by_device;
+    };
+    std::unordered_map<std::pair<uint64_t, uint64_t>, DeviceMappings, PairHash>
+        fabric_device_entries_;
     RWSpinlock remap_lock_;
     hip_mapping_trace::Limiter mapping_trace_;
     bool use_fabric_mem_;
@@ -205,6 +215,7 @@ class HipTransport : public Transport {
     bool access_all_devices_;
     int num_devices_ = 0;
     bool memcpy_batch_;
+    bool fabric_per_device_ = false;
 
     std::mutex register_mutex_;
     struct PublishedBuffer {
