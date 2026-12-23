@@ -80,6 +80,10 @@
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
 #endif
+#ifdef USE_HIP
+#include <hip/hip_runtime_api.h>
+#include "transport/hip_transport/hip_mapping_trace.h"
+#endif
 #ifdef USE_INTRA_NVLINK
 #include "gpu_vendor/intra_nvlink.h"
 #endif
@@ -163,10 +167,39 @@ std::shared_ptr<RegisteredPinnedRegion> TryPinStoreSegment(
     void *ptr, size_t size, const std::string &protocol,
     const char *segment_owner) {
     if (!IsHostStoreSegmentProtocol(protocol)) return nullptr;
-    return RegisteredPinnedMemoryManager::instance().try_pin(
+    auto region = RegisteredPinnedMemoryManager::instance().try_pin(
         ptr, size,
         std::string("Store segment ") + segment_owner +
             " protocol=" + protocol);
+#ifdef USE_HIP
+    // Startup-only evidence for the actual registered Store allocation.
+    // Keep this separate from the per-transport mapping-event budget.
+    if (region && protocol == "hip" && std::strcmp(segment_owner, "setup") == 0 &&
+        hip_mapping_trace::ParseLimit(getenv("MC_HIP_MAPPING_TRACE")) > 0) {
+        const hipError_t prior = hipPeekAtLastError();
+        int attr_rc = -1;
+        int attr_type = -1;
+        int attr_device = -1;
+        if (prior == hipSuccess) {
+            hipPointerAttribute_t attr = {};
+            const hipError_t err = hipPointerGetAttributes(&attr, ptr);
+            attr_rc = static_cast<int>(err);
+            if (err == hipSuccess) {
+                attr_type = static_cast<int>(attr.type);
+                attr_device = attr.device;
+            } else {
+                (void)hipGetLastError();
+            }
+        }
+        LOG(INFO) << "Store host pointer trace: pid=" << getpid()
+                  << " owner=setup protocol=hip base=" << ptr
+                  << " length=" << size
+                  << " query_prior_error=" << static_cast<int>(prior)
+                  << " attr_rc=" << attr_rc << " attr_type=" << attr_type
+                  << " attr_device=" << attr_device;
+    }
+#endif
+    return region;
 }
 
 bool ReleasePinnedRegionForFree(

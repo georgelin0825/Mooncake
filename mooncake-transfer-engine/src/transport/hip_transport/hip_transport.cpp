@@ -1571,6 +1571,27 @@ int HipTransport::mapBuffer(uint64_t target_id, const BufferDesc& entry,
         rc = mapBufferLocked(target_id, entry, local_device, mapping,
                              tracing ? &trace : nullptr, current_device);
     }
+    // A new mapping: ask HIP, outside the lock, which device it attributes
+    // the mapped base to. `mapping`
+    // keeps the base mapped meanwhile. Preserve an existing thread-local HIP
+    // error by skipping observation. With a clean error state, query failures
+    // are cleared after recording. Observation never changes this call's rc.
+    for (auto& record : trace) {
+        if (record.event != hip_mapping_trace::Event::kOpen || record.rc != 0 ||
+            !mapping || record.mapped_base != mapping->base)
+            continue;
+        record.query_prior_error = static_cast<int>(hipPeekAtLastError());
+        if (record.query_prior_error != static_cast<int>(hipSuccess)) continue;
+        hipPointerAttribute_t attr = {};
+        hipError_t err = hipPointerGetAttributes(&attr, mapping->base);
+        record.attr_rc = static_cast<int>(err);
+        if (err == hipSuccess) {
+            record.attr_type = static_cast<int>(attr.type);
+            record.attr_device = attr.device;
+        } else {
+            (void)hipGetLastError();
+        }
+    }
     for (const auto& record : trace) emitMappingTrace(record);
     return rc;
 }

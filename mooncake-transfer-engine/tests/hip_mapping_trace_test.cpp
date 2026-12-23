@@ -2,6 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#include <climits>
+#include <cfloat>
+#include <cstdint>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -132,6 +135,42 @@ TEST(HipMappingTraceTest, BudgetEndsRecordBuildingAndCountsLaterMisses) {
     EXPECT_EQ(limiter.dropped(), 0u);
     Limiter off(0);
     EXPECT_FALSE(off.HasBudget());
+}
+
+TEST(HipMappingTraceTest, PointerFieldsDefaultToNotQueried) {
+    Record r;
+    const std::string line = Format(r);
+    for (const char* part : {"query_prior_error=-1", "attr_rc=-1", "attr_type=-1",
+                             "attr_device=-1"})
+        EXPECT_NE(line.find(part), std::string::npos) << part;
+    r.attr_rc = 0;
+    r.attr_type = 2;
+    r.attr_device = 3;
+    r.query_prior_error = 0;
+    const std::string set = Format(r);
+    for (const char* part : {"query_prior_error=0", "attr_rc=0", "attr_type=2",
+                             "attr_device=3"})
+        EXPECT_NE(set.find(part), std::string::npos) << part << " in " << set;
+}
+
+TEST(HipMappingTraceTest, LongestLineIsNotTruncated) {
+    Record r;
+    r.event = Event::kReplace;
+    r.rc = INT32_MIN;
+    r.target_id = UINT64_MAX;
+    r.remote_addr = UINT64_MAX;
+    r.length = UINT64_MAX;
+    r.kind = "undecodable";
+    r.chunks = UINT32_MAX;
+    r.generation = r.old_generation = UINT64_MAX;
+    r.local_device = r.current_device = INT32_MIN;
+    r.mapped_base = reinterpret_cast<void*>(UINTPTR_MAX);
+    r.mask_before = r.mask_after = UINT64_MAX;
+    r.open_ms = DBL_MAX;
+    r.attr_rc = r.attr_type = r.attr_device = INT32_MIN;
+    r.query_prior_error = INT32_MIN;
+    const std::string line = Format(r);
+    EXPECT_NE(line.find("attr_device=-2147483648"), std::string::npos) << line;
 }
 
 }  // namespace

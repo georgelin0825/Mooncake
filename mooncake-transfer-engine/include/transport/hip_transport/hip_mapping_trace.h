@@ -86,16 +86,24 @@ struct Record {
     bool all_before = false;
     bool all_after = false;
     double open_ms = 0;  // kOpen only
+    // kOpen success only, queried after the remap lock is released: what HIP
+    // reports for the mapped base. *_rc is the hipError_t (0 success); -1
+    // means not queried.
+    int query_prior_error = -1;  // Nonzero HIP last-error skips all queries.
+    int attr_rc = -1;
+    int attr_type = -1;    // hipPointerAttribute_t::type
+    int attr_device = -1;  // hipPointerAttribute_t::device
 };
 
 inline std::string Format(const Record& r) {
-    char line[512];
+    char line[1024];
     std::snprintf(
         line, sizeof(line),
         "HipTransport mapping trace: event=%s rc=%d target=%llu "
         "remote=0x%llx+%llu kind=%s chunks=%u gen=%016llx old_gen=%016llx "
         "local_device=%d current_device=%d device_match=%s base=%p "
-        "mask=0x%llx->0x%llx all=%d->%d open_ms=%.3f",
+        "mask=0x%llx->0x%llx all=%d->%d open_ms=%.3f query_prior_error=%d "
+        "attr_rc=%d attr_type=%d attr_device=%d",
         EventName(r.event), r.rc, (unsigned long long)r.target_id,
         (unsigned long long)r.remote_addr, (unsigned long long)r.length,
         r.kind ? r.kind : "-", r.chunks, (unsigned long long)r.generation,
@@ -106,7 +114,8 @@ inline std::string Format(const Record& r) {
                                                : "no",
         r.mapped_base, (unsigned long long)r.mask_before,
         (unsigned long long)r.mask_after, r.all_before ? 1 : 0,
-        r.all_after ? 1 : 0, r.open_ms);
+        r.all_after ? 1 : 0, r.open_ms, r.query_prior_error, r.attr_rc,
+        r.attr_type, r.attr_device);
     return line;
 }
 
@@ -119,6 +128,8 @@ class Records {
     }
     size_t size() const noexcept { return size_; }
     const Record* begin() const noexcept { return records_.data(); }
+    Record* begin() noexcept { return records_.data(); }
+    Record* end() noexcept { return records_.data() + size_; }
     const Record* end() const noexcept { return records_.data() + size_; }
 
    private:
