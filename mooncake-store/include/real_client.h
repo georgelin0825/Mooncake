@@ -257,6 +257,14 @@ class RealClient : public PyClient {
         const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
         const ReplicateConfig &config = ReplicateConfig{});
 
+    // Explicitly ready sources stay unchanged and registered until this call
+    // completes. Only staged relay WRITE copy-in may omit null-stream ordering.
+    std::vector<int> batch_put_from(const std::vector<std::string> &keys,
+                                    const std::vector<void *> &buffers,
+                                    const std::vector<size_t> &sizes,
+                                    const ReplicateConfig &config,
+                                    bool source_ready);
+
     /**
      * @brief Put object data directly from multiple pre-allocated buffers for
      * multiple keys (batch version)
@@ -857,7 +865,8 @@ class RealClient : public PyClient {
     std::vector<tl::expected<void, ErrorCode>> batch_put_from_internal(
         const std::vector<std::string> &keys,
         const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
-        const ReplicateConfig &config = ReplicateConfig{});
+        const ReplicateConfig &config = ReplicateConfig{},
+        bool source_ready = false);
 
     std::vector<tl::expected<void, ErrorCode>>
     batch_put_from_multi_buffers_internal(

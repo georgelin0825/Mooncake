@@ -40,6 +40,21 @@ class HipRelayBatchCopier {
 
     template <class Piece>
     bool Copy(int32_t device, const std::vector<Piece>& pieces) {
+        return CopyImpl(device, pieces, false);
+    }
+
+    // The round owns every destination slot. Caller production has completed,
+    // and source buffers stay unchanged and held until operation completion.
+    template <class Piece>
+    bool CopyInFromReadySource(int32_t device,
+                               const std::vector<Piece>& pieces) {
+        return CopyImpl(device, pieces, true);
+    }
+
+   private:
+    template <class Piece>
+    bool CopyImpl(int32_t device, const std::vector<Piece>& pieces,
+                  bool source_ready) {
         if (pieces.empty()) return true;
         if (!Check(runtime_.SetDevice(device), "select copy device", device))
             return false;
@@ -51,22 +66,25 @@ class HipRelayBatchCopier {
                 return false;
             entry.stream = stream;
         }
-        if (!entry.event) {
-            hipEvent_t event = nullptr;
-            if (!Check(runtime_.CreateEvent(&event, hipEventDisableTiming),
-                       "create event", device))
+        if (!source_ready) {
+            if (!entry.event) {
+                hipEvent_t event = nullptr;
+                if (!Check(runtime_.CreateEvent(&event, hipEventDisableTiming),
+                           "create event", device))
+                    return false;
+                entry.event = event;
+            }
+            // Only previously submitted producer work orders this batch. Later
+            // null-stream work has no implicit dependency on this stream.
+            // Producers on other non-blocking streams still require the
+            // caller's existing fence before submission (ATOM uses
+            // producer_fenced=1).
+            if (!Check(runtime_.RecordEvent(entry.event, nullptr),
+                       "record event", device) ||
+                !Check(runtime_.WaitEvent(entry.stream, entry.event, 0),
+                       "wait event", device))
                 return false;
-            entry.event = event;
         }
-        // Only previously submitted producer work orders this batch. Later
-        // null-stream work has no implicit dependency on this stream.
-        // Producers on other non-blocking streams still require the caller's
-        // existing fence before submission (ATOM uses producer_fenced=1).
-        if (!Check(runtime_.RecordEvent(entry.event, nullptr), "record event",
-                   device) ||
-            !Check(runtime_.WaitEvent(entry.stream, entry.event, 0),
-                   "wait event", device))
-            return false;
 
         std::vector<void*> dsts, srcs;
         std::vector<size_t> sizes;

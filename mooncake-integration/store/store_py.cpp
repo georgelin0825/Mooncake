@@ -3784,22 +3784,38 @@ NB_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
                const std::vector<uintptr_t> &buffer_ptrs,
-               const std::vector<size_t> &sizes,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const std::vector<size_t> &sizes, const ReplicateConfig &config,
+               bool source_ready) {
                 std::vector<void *> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
                     buffers.push_back(reinterpret_cast<void *>(ptr));
+                }
+                if (source_ready) {
+                    auto client =
+                        std::dynamic_pointer_cast<RealClient>(self.store_);
+                    if (!client) {
+                        LOG(ERROR)
+                            << "source_ready requires a local RealClient";
+                        return std::vector<int>(
+                            keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                    }
+                    py::gil_scoped_release release;
+                    return client->batch_put_from(keys, buffers, sizes, config,
+                                                  true);
                 }
                 py::gil_scoped_release release;
                 return self.store_->batch_put_from(keys, buffers, sizes,
                                                    config);
             },
             py::arg("keys"), py::arg("buffer_ptrs"), py::arg("sizes"),
-            py::arg("config") = ReplicateConfig{},
+            py::arg("config") = ReplicateConfig{}, py::kw_only(),
+            py::arg("source_ready") = false,
             "Put object data directly from pre-allocated buffers for "
             "multiple "
-            "keys")
+            "keys. source_ready opts a local client into staged relay WRITE "
+            "copies after caller-completed source production. Sources must "
+            "remain unchanged and alive through completion.")
         .def(
             "put",
             [](MooncakeStorePyWrapper &self, const std::string &key,

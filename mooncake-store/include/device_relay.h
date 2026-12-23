@@ -108,6 +108,14 @@ class DeviceRelayStaging {
     // stream like copyIn / copyOut. False when this staging has no batched
     // copy or a piece failed; the caller then copies piece by piece.
     virtual bool copyBatch(const std::vector<CopyPiece>&) { return false; }
+    // Only for requester WRITE into a slot exclusively held by its round.
+    // The caller has completed source production and holds unchanged source
+    // buffers through operation completion. Other staging implementations may
+    // retain their usual ordering while supporting the same contract.
+    virtual bool copyInBatchFromReadySource(
+        const std::vector<CopyPiece>& pieces) {
+        return copyBatch(pieces);
+    }
 };
 
 // `bytes` of device memory on each of `devices`, or on every device the
@@ -346,6 +354,12 @@ class DeviceRelay {
     std::shared_ptr<OperationState> submit(
         std::vector<DeviceRelayTransfer> transfers,
         TransferRequest::OpCode opcode, Fallback fallback);
+    // source_ready applies only to staged requester WRITE copy-in. READ,
+    // direct owner copies and fallback transports keep their default behavior.
+    // Sources remain unchanged and alive through the returned operation.
+    std::shared_ptr<OperationState> submit(
+        std::vector<DeviceRelayTransfer> transfers,
+        TransferRequest::OpCode opcode, Fallback fallback, bool source_ready);
 
     DeviceRelayStats stats() const;
 

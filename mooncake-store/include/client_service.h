@@ -377,6 +377,14 @@ class Client {
         std::vector<std::vector<Slice>>& batched_slices,
         const ReplicateConfig& config, const WriteBufferStager& stager,
         bool group_by_target = false);
+    // source_ready is per-call. All supplied source production must already
+    // be complete and buffers remain unchanged through terminal completion.
+    // A stager may replace the source, so its output retains default ordering.
+    std::vector<tl::expected<void, ErrorCode>> BatchPut(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        bool group_by_target, bool source_ready);
 
     /**
      * @brief Write slices into a memory replica at an object-byte offset.
@@ -1230,7 +1238,8 @@ class Client {
     void ComputeBatchObjectChecksums(std::vector<PutOperation>& ops);
     void StageWriteBuffersForRemoteReplicas(std::vector<PutOperation>& ops,
                                             const WriteBufferStager& stager);
-    void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
+    void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target,
+                         bool source_ready = false);
     void WaitForTransfers(std::vector<PutOperation>& ops);
     void SubmitDfsWrites(std::vector<PutOperation>& ops);
     void FinalizeBatchPut(std::vector<PutOperation>& ops);

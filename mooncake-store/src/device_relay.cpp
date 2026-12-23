@@ -391,6 +391,11 @@ class HipRelayStaging final : public DeviceRelayStaging {
     bool copyBatch(const std::vector<CopyPiece>& pieces) override {
         return ThreadRelayBatchCopier().Copy(device_id_, pieces);
     }
+    bool copyInBatchFromReadySource(
+        const std::vector<CopyPiece>& pieces) override {
+        return ThreadRelayBatchCopier().CopyInFromReadySource(device_id_,
+                                                              pieces);
+    }
 #endif
 
    private:
@@ -691,7 +696,7 @@ class DeviceRelay::Impl {
 
     std::shared_ptr<OperationState> submit(
         std::vector<DeviceRelayTransfer> transfers,
-        TransferRequest::OpCode opcode, Fallback fallback) {
+        TransferRequest::OpCode opcode, Fallback fallback, bool source_ready) {
         auto state = std::make_shared<RelayOperationState>();
         auto trace = relay_phase_trace::NewRequester(
             requester_, opcode == TransferRequest::WRITE);
@@ -707,7 +712,8 @@ class DeviceRelay::Impl {
             if (!stopped)
                 queue_.push_back(
                     {std::move(transfers), opcode == TransferRequest::WRITE,
-                     std::move(fallback), state, std::move(trace)});
+                     std::move(fallback), state, std::move(trace),
+                     source_ready && opcode == TransferRequest::WRITE});
         }
         if (stopped) {
             if (trace) {
@@ -830,6 +836,7 @@ class DeviceRelay::Impl {
         Fallback fallback;
         std::shared_ptr<RelayOperationState> state;
         std::unique_ptr<relay_phase_trace::Requester> trace;
+        bool source_ready = false;
     };
 
     struct Requests {
@@ -984,7 +991,8 @@ class DeviceRelay::Impl {
     // one batch when the staging has one, else piece by piece.
     static bool copyPieces(DeviceRelayStaging& staging,
                            const std::vector<Piece>& pieces, bool to_slot,
-                           uint64_t* elapsed_ns = nullptr) {
+                           uint64_t* elapsed_ns = nullptr,
+                           bool source_ready = false) {
         relay_phase_trace::Timer timer(elapsed_ns);
         std::vector<DeviceRelayStaging::CopyPiece> batch;
         batch.reserve(pieces.size());
@@ -995,7 +1003,10 @@ class DeviceRelay::Impl {
             else
                 batch.push_back({host, piece.slot, piece.length});
         }
-        if (staging.copyBatch(batch)) return true;
+        const bool copied = to_slot && source_ready
+                                ? staging.copyInBatchFromReadySource(batch)
+                                : staging.copyBatch(batch);
+        if (copied) return true;
 #if defined(USE_HIP) && defined(MC_HIP_HAS_MEMCPY_BATCH)
         // This implementation supports batching. Its failure is a real
         // failure, and must not select the synchronous per-piece fallback.
@@ -1430,11 +1441,12 @@ class DeviceRelay::Impl {
     Outcome exchange(const Slot& slot, const std::string& endpoint,
                      const Peer& peer, const Request& request,
                      const std::vector<Piece>& pieces, Clients& clients,
-                     relay_phase_trace::Round& trace) {
+                     relay_phase_trace::Round& trace, bool source_ready) {
         DeviceRelayStaging& staging = *stagings_[slot.device];
         if (request.write &&
             !copyPieces(staging, pieces, /*to_slot=*/true,
-                        trace.enabled ? &trace.copy_in_ns : nullptr))
+                        trace.enabled ? &trace.copy_in_ns : nullptr,
+                        source_ready && !request.direct))
             return Outcome::kRedo;
         Outcome outcome = call(peer.rpc_endpoint, request, clients, trace);
         if (outcome == Outcome::kUnknown &&
@@ -1721,8 +1733,9 @@ class DeviceRelay::Impl {
             pieces.push_back(
                 {slot->base + piece.offset, piece.local, 0, piece.length});
         }
-        const Outcome outcome = exchange(*slot, endpoint, *known.peer, request,
-                                         pieces, clients, trace);
+        const Outcome outcome =
+            exchange(*slot, endpoint, *known.peer, request, pieces, clients,
+                     trace, job.op.source_ready);
         if (outcome == Outcome::kUnknown) {
             // The peer could not be fenced and may still read or write the
             // slot, so it stays out of use.
@@ -2019,7 +2032,14 @@ void DeviceRelay::refuse(Refusal reason, const std::string& endpoint) {
 std::shared_ptr<OperationState> DeviceRelay::submit(
     std::vector<DeviceRelayTransfer> transfers, TransferRequest::OpCode opcode,
     Fallback fallback) {
-    return impl_->submit(std::move(transfers), opcode, std::move(fallback));
+    return submit(std::move(transfers), opcode, std::move(fallback), false);
+}
+
+std::shared_ptr<OperationState> DeviceRelay::submit(
+    std::vector<DeviceRelayTransfer> transfers, TransferRequest::OpCode opcode,
+    Fallback fallback, bool source_ready) {
+    return impl_->submit(std::move(transfers), opcode, std::move(fallback),
+                         source_ready);
 }
 
 DeviceRelayStats DeviceRelay::stats() const { return impl_->stats(); }

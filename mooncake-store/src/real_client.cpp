@@ -6121,6 +6121,13 @@ std::string RealClient::get_hostname() const { return local_hostname; }
 std::vector<int> RealClient::batch_put_from(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config) {
+    return batch_put_from(keys, buffers, sizes, config, false);
+}
+
+std::vector<int> RealClient::batch_put_from(
+    const std::vector<std::string> &keys, const std::vector<void *> &buffers,
+    const std::vector<size_t> &sizes, const ReplicateConfig &config,
+    bool source_ready) {
     batch_put_trace::Scope trace(batch_put_trace::Api::kRealBatchPutFrom,
                                  keys.size());
     if (auto *record = trace.record()) {
@@ -6131,7 +6138,8 @@ std::vector<int> RealClient::batch_put_from(
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() {
-                return batch_put_from_internal(keys, buffers, sizes, config);
+                return batch_put_from_internal(keys, buffers, sizes, config,
+                                               source_ready);
             },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
@@ -6193,7 +6201,8 @@ RealClient::batch_put_from_dummy_helper(
 
 std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
-    const std::vector<size_t> &sizes, const ReplicateConfig &config) {
+    const std::vector<size_t> &sizes, const ReplicateConfig &config,
+    bool source_ready) {
     if (config.prefer_alloc_in_same_node) {
         LOG(ERROR) << "prefer_alloc_in_same_node is not supported.";
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -6238,7 +6247,8 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
     // Grouping changes transfer submission and failure sharing only. Keep the
     // caller's replica/placement configuration and the empty stager unchanged.
     return client_->BatchPut(keys, ordered_batched_slices, config, {},
-                             GetBatchPutFromConfig().group_by_target);
+                             GetBatchPutFromConfig().group_by_target,
+                             source_ready);
 }
 
 tl::expected<void, ErrorCode> RealClient::put_from_internal(

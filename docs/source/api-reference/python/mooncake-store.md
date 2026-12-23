@@ -3174,7 +3174,7 @@ def batch_put_tensor_with_tp_from(self, base_keys: List[str], buffer_ptrs: List[
 Store multiple objects from pre-registered buffers (zero-copy).
 
 ```python
-def batch_put_from(self, keys: List[str], buffer_ptrs: List[int], sizes: List[int], config: ReplicateConfig = None) -> List[int]
+def batch_put_from(self, keys: List[str], buffer_ptrs: List[int], sizes: List[int], config: ReplicateConfig = None, *, source_ready: bool = False) -> List[int]
 ```
 
 **Parameters:**
@@ -3185,6 +3185,23 @@ def batch_put_from(self, keys: List[str], buffer_ptrs: List[int], sizes: List[in
 
 **Returns:**
 - `List[int]`: List of status codes for each operation (0 = success, negative = error)
+
+`source_ready` is a keyword-only option that defaults to `False`. Set it to
+`True` only after all GPU or host producers of every source buffer have
+completed. Keep those buffers unchanged, registered, and alive until the call
+finishes, including retries and error settlement. The local `RealClient` then
+allows staged relay WRITE copy-in to omit its extra default-stream dependency.
+Each destination staging slot is exclusively held by that round. Copy completion
+waits and uncertain-completion resource retention remain enabled.
+
+The option belongs to this call and follows its asynchronous relay operations.
+READ, LOCAL_MEMCPY, direct owner copies, owner readiness, and fallback transports
+retain their existing ordering. Dummy-client mode returns `INVALID_PARAMS` for `source_ready=True`.
+Existing calls with three or four positional arguments remain supported.
+
+The Python keyword is backward compatible for existing callers. Native components
+using `DeviceRelayStaging` must be rebuilt together because its staging interface
+has gained a virtual method. The new option adds no master or owner RPC fields.
 
 ---
 

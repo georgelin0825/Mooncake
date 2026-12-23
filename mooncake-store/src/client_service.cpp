@@ -3248,7 +3248,7 @@ void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
 }
 
 void Client::SubmitTransfers(std::vector<PutOperation>& ops,
-                             bool group_by_target) {
+                             bool group_by_target, bool source_ready) {
     if (std::all_of(ops.begin(), ops.end(),
                     [](const PutOperation& op) { return op.IsResolved(); })) {
         return;
@@ -3322,9 +3322,9 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                                               ? ReplicaType::MEMORY
                                               : ReplicaType::NOF_SSD;
                 std::optional<TransferFuture> submit_result =
-                    transfer_submitter_->submit(replica, op.slices,
-                                                TransferRequest::WRITE,
-                                                TransferIntent::kUnspecified);
+                    transfer_submitter_->submit(
+                        replica, op.slices, TransferRequest::WRITE,
+                        TransferIntent::kUnspecified, source_ready);
 
                 if (!submit_result) {
                     std::string failure_context =
@@ -3348,7 +3348,7 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
     for (auto& [endpoint, group] : target_groups) {
         auto submit_result = transfer_submitter_->submit_batch(
             group.replicas, group.slices, TransferRequest::WRITE,
-            TransferIntent::kUnspecified);
+            TransferIntent::kUnspecified, source_ready);
         for (auto* op : group.ops) {
             if (!submit_result) {
                 op->transfer_summary.RecordFailure(ReplicaType::MEMORY,
@@ -4085,6 +4085,15 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
+    return BatchPut(keys, batched_slices, config, stager, group_by_target,
+                    false);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
+    const std::vector<ObjectKey>& keys,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager,
+    bool group_by_target, bool source_ready) {
     using batch_put_trace::Phase;
     batch_put_trace::Scope trace(batch_put_trace::Api::kClientBatchPut,
                                  keys.size());
@@ -4185,8 +4194,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     auto t0 = std::chrono::steady_clock::now();
     {
         batch_put_trace::ScopedPhase phase(Phase::kSubmit, trace.state());
-        SubmitTransfers(
-            ops, group_by_target || client_cfg.prefer_alloc_in_same_node);
+        SubmitTransfers(ops,
+                        group_by_target || client_cfg.prefer_alloc_in_same_node,
+                        source_ready && !stager);
     }
     {
         batch_put_trace::ScopedPhase phase(Phase::kWait, trace.state());

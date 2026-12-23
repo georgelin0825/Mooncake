@@ -358,5 +358,141 @@ TEST_F(HipRelayBatchCopyTest, EmptyBatchNeedsNoRuntimeCalls) {
     EXPECT_TRUE(runtime.Events().empty());
 }
 
+TEST_F(HipRelayBatchCopyTest, ReadySourceSkipsOrderingAndCompletesPayload) {
+    runtime.defer_payload = true;
+    Copier copier(runtime);
+    for (size_t count : {1u, 3u, 8194u}) {
+        SCOPED_TRACE(count);
+        std::memset(destination, 0, sizeof(destination));
+        runtime.ClearEvents();
+        EXPECT_TRUE(copier.CopyInFromReadySource(0, Pieces(count)));
+        const auto events = runtime.Events();
+        EXPECT_EQ(std::count(events.begin(), events.end(), "record null"), 0);
+        EXPECT_EQ(std::count(events.begin(), events.end(), "wait 0"), 0);
+        EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 1);
+        EXPECT_EQ(runtime.PendingCopies(), 0u);
+        EXPECT_EQ(std::memcmp(destination, source, sizeof(source)), 0);
+    }
+}
+
+TEST_F(HipRelayBatchCopyTest, OrdinaryCallsAfterReadyReestablishOrdering) {
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.CopyInFromReadySource(0, Pieces()));
+    EXPECT_TRUE(copier.Copy(0, Pieces()));
+    EXPECT_TRUE(copier.CopyInFromReadySource(0, Pieces()));
+    EXPECT_TRUE(copier.Copy(0, Pieces()));
+    const auto events = runtime.Events();
+    EXPECT_EQ(std::count(events.begin(), events.end(), "record null"), 2);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "wait 0"), 2);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 4);
+}
+
+TEST_F(HipRelayBatchCopyTest, ReadySourceDoesNotUseProducerEventResources) {
+    for (const auto* phase : {"event", "record", "wait"}) {
+        SCOPED_TRACE(phase);
+        FakeHipRuntime runtime;
+        runtime.fail = phase;
+        Copier copier(runtime);
+        EXPECT_TRUE(copier.CopyInFromReadySource(0, Pieces()));
+        EXPECT_EQ(runtime.Events(),
+                  (Events{"device 0",
+                          "stream " + std::to_string(hipStreamNonBlocking),
+                          "batch 3", "sync"}));
+    }
+}
+
+TEST_F(HipRelayBatchCopyTest, ReadySourceCreationFailureNeverCopies) {
+    for (const auto* phase : {"device", "stream"}) {
+        SCOPED_TRACE(phase);
+        FakeHipRuntime runtime;
+        runtime.fail = phase;
+        Copier copier(runtime);
+        EXPECT_FALSE(copier.CopyInFromReadySource(0, Pieces()));
+        const auto events = runtime.Events();
+        EXPECT_EQ(std::count(events.begin(), events.end(), "batch 3"), 0);
+        EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 0);
+    }
+}
+
+TEST_F(HipRelayBatchCopyTest, ReadySourceFailedPrefixDrainsBeforeSuffixRetry) {
+    runtime.fail = "batch";
+    runtime.defer_payload = true;
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.CopyInFromReadySource(0, Pieces()));
+    const auto events = runtime.Events();
+    const auto first_sync = std::find(events.begin(), events.end(), "sync");
+    const auto first_retry = std::find(events.begin(), events.end(), "async 4");
+    EXPECT_LT(first_sync, first_retry);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "async 4"), 2);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 2);
+    EXPECT_EQ(runtime.PendingCopies(), 0u);
+    EXPECT_EQ(std::memcmp(destination, source, sizeof(source)), 0);
+}
+
+TEST_F(HipRelayBatchCopyTest,
+       ReadySourceUnknownCompletionRetainsCallAndStream) {
+    runtime.sync_results = {hipErrorUnknown, hipErrorUnknown, hipSuccess};
+    runtime.gate_retries = true;
+    runtime.defer_payload = true;
+    auto worker = std::async(std::launch::async, [&] {
+        Copier copier(runtime);
+        return copier.CopyInFromReadySource(0, Pieces());
+    });
+    EXPECT_TRUE(runtime.WaitForRetries(1));
+    EXPECT_EQ(worker.wait_for(std::chrono::milliseconds(0)),
+              std::future_status::timeout);
+    runtime.PermitRetries(1);
+    EXPECT_TRUE(runtime.WaitForRetries(2));
+    EXPECT_EQ(worker.wait_for(std::chrono::milliseconds(0)),
+              std::future_status::timeout);
+    const auto held = runtime.Events();
+    EXPECT_EQ(runtime.PendingCopies(), 3u);
+    EXPECT_EQ(std::string(destination, sizeof(destination)),
+              std::string(4, '\0'));
+    EXPECT_EQ(std::count(held.begin(), held.end(), "destroy stream"), 0);
+    runtime.PermitRetries(SIZE_MAX);
+    EXPECT_FALSE(worker.get());
+    EXPECT_EQ(runtime.PendingCopies(), 0u);
+    EXPECT_EQ(std::memcmp(destination, source, sizeof(source)), 0);
+    const auto events = runtime.Events();
+    EXPECT_EQ(std::count(events.begin(), events.end(), "batch 3"), 1);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 3);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "destroy stream"), 1);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "destroy event"), 0);
+}
+
+TEST_F(HipRelayBatchCopyTest, ReadySourceUnknownPrefixDrainNeverRetries) {
+    runtime.fail = "batch";
+    runtime.defer_payload = true;
+    runtime.sync_results = {hipErrorUnknown, hipSuccess};
+    Copier copier(runtime);
+    EXPECT_FALSE(copier.CopyInFromReadySource(0, Pieces()));
+    const auto events = runtime.Events();
+    EXPECT_EQ(std::count(events.begin(), events.end(), "batch 3"), 1);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "async 4"), 0);
+    EXPECT_EQ(runtime.PendingCopies(), 0u);
+}
+
+TEST_F(HipRelayBatchCopyTest,
+       ReadySourceCleanupSelectsDeviceAndSkipsUnusedEvent) {
+    {
+        Copier copier(runtime);
+        EXPECT_TRUE(copier.CopyInFromReadySource(0, Pieces()));
+        EXPECT_TRUE(copier.CopyInFromReadySource(1, Pieces()));
+        runtime.current_device = 7;
+        runtime.ClearEvents();
+    }
+    const auto events = runtime.Events();
+    EXPECT_EQ(std::count(events.begin(), events.end(), "destroy stream"), 2);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "destroy event"), 0);
+    EXPECT_EQ(events.back(), "device 7");
+}
+
+TEST_F(HipRelayBatchCopyTest, ReadySourceEmptyBatchNeedsNoRuntimeCalls) {
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.CopyInFromReadySource(0, Pieces(0)));
+    EXPECT_TRUE(runtime.Events().empty());
+}
+
 }  // namespace
 }  // namespace mooncake::store::device_relay_detail
