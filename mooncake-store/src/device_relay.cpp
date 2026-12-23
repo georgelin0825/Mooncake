@@ -101,8 +101,11 @@ class RelayOperationState : public OperationState {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             result_.emplace(error_code);
+            // Relay failure can leave peer work or a TE fallback outstanding.
+            publish_transfer_trace(error_code, std::nullopt);
         }
         cv_.notify_all();
+        emit_transfer_trace();
     }
 
     void wait_for_completion() override {

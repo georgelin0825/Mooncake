@@ -5,6 +5,12 @@ target_link_libraries(batch_put_trace_test PRIVATE glog::glog gtest gtest_main
                                                    pthread)
 add_test(NAME batch_put_trace_test COMMAND batch_put_trace_test)
 
+add_executable(transfer_trace_test transfer_trace_test.cpp)
+target_link_libraries(transfer_trace_test PRIVATE glog::glog gtest gtest_main
+                                                  pthread)
+add_test(NAME transfer_trace_test COMMAND transfer_trace_test)
+set_tests_properties(transfer_trace_test PROPERTIES TIMEOUT 60)
+
 function(add_store_test name)
   add_executable(${name} ${ARGN})
   target_include_directories(${name} PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
@@ -42,6 +48,8 @@ function(add_ha_test name)
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
+add_store_test(transfer_trace_operation_test transfer_trace_operation_test.cpp)
+set_tests_properties(transfer_trace_operation_test PROPERTIES TIMEOUT 60)
 add_store_test(buffer_allocator_test buffer_allocator_test.cpp)
 add_store_test(engram_coordinator_test engram_coordinator_test.cpp)
 add_store_test(

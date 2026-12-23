@@ -1,4 +1,5 @@
 #include "transfer_task.h"
+#include "transfer_trace.h"
 
 #include <glog/logging.h>
 
@@ -799,15 +800,17 @@ MemcpyWorkerPool::~MemcpyWorkerPool() {
 }
 
 void MemcpyWorkerPool::submitTask(MemcpyTask task) {
+    bool rejected;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        if (shutdown_.load()) {
-            LOG(WARNING)
-                << "Attempting to submit task to shutdown MemcpyWorkerPool";
-            task.state->set_completed(ErrorCode::TRANSFER_FAIL);
-            return;
-        }
-        task_queue_.push(std::move(task));
+        rejected = shutdown_.load();
+        if (!rejected) task_queue_.push(std::move(task));
+    }
+    if (rejected) {
+        LOG(WARNING)
+            << "Attempting to submit task to shutdown MemcpyWorkerPool";
+        task.state->set_completed(ErrorCode::TRANSFER_FAIL);
+        return;
     }
     queue_cv_.notify_one();
 }
@@ -935,6 +938,22 @@ void MemcpyWorkerPool::workerThread() {
     VLOG(2) << "MemcpyWorkerPool worker thread exiting";
 }
 
+OperationState::OperationState() : transfer_trace_(transfer_trace::current) {
+    if (transfer_trace_) transfer_trace_->Bind();
+}
+
+void OperationState::publish_transfer_trace(
+    ErrorCode error_code, std::optional<bool> backend_terminal,
+    bool timed_out) noexcept {
+    if (transfer_trace_)
+        transfer_trace_->Publish(static_cast<int>(error_code), backend_terminal,
+                                 timed_out);
+}
+
+void OperationState::emit_transfer_trace() noexcept {
+    if (transfer_trace_) transfer_trace_->EmitPublished();
+}
+
 // ============================================================================
 // TransferEngineOperationState Implementation
 // ============================================================================
@@ -949,13 +968,14 @@ TransferEngineOperationState::~TransferEngineOperationState() {
 }
 
 bool TransferEngineOperationState::is_completed() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (result_.has_value()) {
-        return true;
+    bool completed;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!result_.has_value()) check_task_status();
+        completed = result_.has_value();
     }
-
-    check_task_status();
-    return result_.has_value();
+    emit_transfer_trace();
+    return completed;
 }
 
 void TransferEngineOperationState::check_task_status() {
@@ -1046,10 +1066,12 @@ void TransferEngineOperationState::check_task_status() {
         ec = ErrorCode::TRANSFER_FAIL;
     }
 
-    set_result_internal(ec);
+    set_result_internal(ec, true);
 }
 
-void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
+void TransferEngineOperationState::set_result_internal(
+    ErrorCode error_code, std::optional<bool> backend_terminal,
+    bool timed_out) {
     if (result_.has_value()) {
         LOG(ERROR) << "Attempting to set result multiple times for batch "
                    << batch_id_
@@ -1062,6 +1084,7 @@ void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
     VLOG(1) << "Setting transfer result for batch " << batch_id_ << " to "
             << static_cast<int>(error_code);
     result_.emplace(error_code);
+    publish_transfer_trace(error_code, backend_terminal, timed_out);
 }
 
 void TransferEngineOperationState::wait_for_completion() {
@@ -1116,8 +1139,9 @@ void TransferEngineOperationState::wait_for_completion() {
                       : ErrorCode::TRANSFER_FAIL;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            set_result_internal(error_code);
+            set_result_internal(error_code, completed, !completed);
         }
+        emit_transfer_trace();
         if (completed) {
             VLOG(1) << "Transfer engine operation completed for batch "
                     << batch_id_
@@ -1145,8 +1169,10 @@ void TransferEngineOperationState::wait_for_completion() {
                 // too, or a late completion racing the timeout is a data
                 // race on result_.
                 std::lock_guard<std::mutex> lock(mutex_);
-                set_result_internal(ErrorCode::TRANSFER_FAIL);
+                set_result_internal(ErrorCode::TRANSFER_FAIL, std::nullopt,
+                                    true);
             }
+            emit_transfer_trace();
             return;
         }
 
@@ -1162,6 +1188,7 @@ void TransferEngineOperationState::wait_for_completion() {
         VLOG(1) << "Transfer engine operation still pending for batch "
                 << batch_id_;
     }
+    emit_transfer_trace();
 }
 
 // ============================================================================
@@ -1240,9 +1267,36 @@ TransferSubmitter::TransferSubmitter(
             << memcpy_enabled_;
 }
 
+namespace {
+
+void AddTransferTrace(transfer_trace::Scope& scope,
+                      const std::string& local_endpoint,
+                      const Replica::Descriptor& replica,
+                      const std::vector<Slice>& slices) {
+    if (!transfer_trace::current || !replica.is_memory_replica()) return;
+    uint64_t bytes = 0;
+    for (const auto& slice : slices) {
+        if (slice.size > UINT64_MAX - bytes) {
+            transfer_trace::current->submission().metadata_valid = false;
+            return;
+        }
+        bytes += slice.size;
+    }
+    scope.AddTransfer(
+        local_endpoint,
+        replica.get_memory_descriptor().buffer_descriptor.transport_endpoint_,
+        bytes, slices.size());
+}
+
+}  // namespace
+
 std::optional<TransferFuture> TransferSubmitter::submit(
     const Replica::Descriptor& replica, std::vector<Slice>& slices,
     TransferRequest::OpCode op_code, TransferIntent intent) {
+    transfer_trace::Scope trace(replica.is_memory_replica(),
+                                op_code == TransferRequest::READ,
+                                static_cast<int>(intent));
+    AddTransferTrace(trace, local_endpoint_, replica, slices);
     std::optional<TransferFuture> future;
 
     if (replica.is_memory_replica()) {
@@ -1300,6 +1354,14 @@ std::optional<TransferFuture> TransferSubmitter::submitBatch(
     std::vector<std::vector<Slice>>& all_slices,
     TransferRequest::OpCode op_code, TransferIntent intent,
     const std::vector<store::DeviceRelayRoute>* known_routes) {
+    transfer_trace::Scope trace(true, op_code == TransferRequest::READ,
+                                static_cast<int>(intent));
+    if (transfer_trace::current) {
+        for (size_t i = 0; i < std::min(replicas.size(), all_slices.size());
+             ++i)
+            AddTransferTrace(trace, local_endpoint_, replicas[i],
+                             all_slices[i]);
+    }
     if (replicas.size() != all_slices.size()) {
         LOG(ERROR) << "Mismatched replicas and slice lists";
         return std::nullopt;
@@ -1379,6 +1441,8 @@ std::optional<TransferFuture> TransferSubmitter::submitBatch(
         }
     }
 
+    transfer_trace::SetPath(use_local_memcpy ? "LOCAL_MEMCPY"
+                                             : "TRANSFER_ENGINE");
     std::vector<TransferRequest> requests;
     std::vector<MemcpyOperation> memcpy_operations;
     if (use_local_memcpy)
@@ -1940,6 +2004,7 @@ std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperation(
 
 std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperations(
     std::vector<MemcpyOperation> operations) {
+    transfer_trace::SetPath("LOCAL_MEMCPY");
     auto state = std::make_shared<MemcpyOperationState>();
     const size_t operation_count = operations.size();
     MemcpyTask task(std::move(operations), state);
@@ -1953,6 +2018,7 @@ std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperations(
 
 std::optional<TransferFuture> TransferSubmitter::submitTransfer(
     std::vector<TransferRequest>& requests, TransferIntent intent) {
+    transfer_trace::SetPath("TRANSFER_ENGINE");
     const size_t batch_size = requests.size();
 
     BatchID batch_id = INVALID_BATCH_ID;
@@ -1993,6 +2059,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             tr.intent_type = *tent_intent;
             tent_reqs.push_back(tr);
         }
+        transfer_trace::SetBatch(batch_id);
         auto tent_status = tent_engine_->submitTransfer(batch_id, tent_reqs);
         if (!tent_status.ok()) {
             LOG(ERROR) << "Failed to submit all transfers, error: "
@@ -2008,6 +2075,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             LOG(ERROR) << "Failed to allocate batch ID";
             return std::nullopt;
         }
+        transfer_trace::SetBatch(batch_id);
         s = engine_.submitTransfer(batch_id, requests);
         if (!s.ok()) {
             LOG(ERROR) << "Failed to submit all transfers, error code is "
@@ -2027,6 +2095,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
     const TransferRequest::OpCode op_code, uint64_t src_offset,
     TransferIntent intent) {
+    transfer_trace::SetPath("TRANSFER_ENGINE");
     if (handle.transport_endpoint_.empty()) {
         LOG(ERROR) << "Transport endpoint is empty for handle with address "
                    << handle.buffer_address_;
@@ -2037,6 +2106,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
                                              op_code, intent))
             return relayed;
     }
+    transfer_trace::SetPath("TRANSFER_ENGINE");
     SegmentHandle seg = 0;
 #ifdef USE_TENT
     if (tent_engine_) {
@@ -2116,6 +2186,8 @@ class RefusedOperationState final : public OperationState {
    public:
     RefusedOperationState() {
         result_ = ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
+        publish_transfer_trace(*result_, std::nullopt);
+        emit_transfer_trace();
     }
     bool is_completed() override { return true; }
     TransferStrategy get_strategy() const override {
@@ -2128,6 +2200,7 @@ class RefusedOperationState final : public OperationState {
 
 TransferFuture TransferSubmitter::refusedTransfer(
     store::DeviceRelayRefusal reason, const std::string& endpoint) {
+    transfer_trace::SetPath("DEVICE_RELAY");
     device_relay_->refuse(reason, endpoint);
     return TransferFuture(std::make_shared<RefusedOperationState>());
 }
@@ -2152,15 +2225,20 @@ class SplitBatchOperationState final : public OperationState {
             if (!part.isReady()) return false;
         }
         collect();
+        emit_transfer_trace();
         return true;
     }
 
     TransferStrategy get_strategy() const override { return strategy_; }
 
-    void wait_for_completion() override { collect(); }
+    void wait_for_completion() override {
+        collect();
+        emit_transfer_trace();
+    }
 
    private:
     void collect() {
+        transfer_trace::EmissionScope emit_after_unlock;
         std::lock_guard<std::mutex> collecting(collect_mutex_);
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -2174,6 +2252,7 @@ class SplitBatchOperationState final : public OperationState {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             result_ = result;
+            publish_transfer_trace(result, std::nullopt);
         }
         cv_.notify_all();
     }
@@ -2190,6 +2269,7 @@ std::optional<TransferFuture> TransferSubmitter::submitBatchByPath(
     const std::vector<std::vector<Slice>>& all_slices,
     const std::vector<BatchPath>& paths, TransferRequest::OpCode op_code,
     TransferIntent intent) {
+    transfer_trace::SetPath("SPLIT");
     std::vector<TransferFuture> parts;
     for (const BatchPath path : {BatchPath::kLocalMemcpy,
                                  BatchPath::kDeviceRelay, BatchPath::kEngine}) {
@@ -2278,7 +2358,11 @@ std::optional<TransferFuture> TransferSubmitter::submitDeviceRelay(
         }
     }
 
-    auto fallback = [this, transfers, op_code, intent]() -> ErrorCode {
+    transfer_trace::SetPath("DEVICE_RELAY");
+    const auto trace = transfer_trace::current;
+    auto fallback = [this, transfers, op_code, intent, trace]() -> ErrorCode {
+        if (trace) trace->MarkFallback();
+        transfer_trace::Scope fallback_trace(trace);
         std::vector<TransferRequest> requests;
         requests.reserve(transfers.size());
         for (const auto& transfer : transfers) {
@@ -2299,7 +2383,13 @@ std::optional<TransferFuture> TransferSubmitter::submitDeviceRelay(
     };
     auto state = device_relay_->submit(std::move(transfers), op_code,
                                        std::move(fallback));
-    if (!state) return std::nullopt;
+    if (!state) {
+        // The relay creates its state before checking whether its queue
+        // stopped. No worker owns that rejected state. The caller can still try
+        // TE.
+        if (trace) trace->Unbind();
+        return std::nullopt;
+    }
     return TransferFuture(std::move(state));
 }
 
@@ -2344,6 +2434,9 @@ std::optional<TransferFuture> TransferSubmitter::submitMemoryWriteOperation(
 std::optional<TransferFuture> TransferSubmitter::submitRangeRead(
     const Replica::Descriptor& replica, std::vector<Slice>& slices,
     uint64_t src_offset, TransferIntent intent) {
+    transfer_trace::Scope trace(replica.is_memory_replica(), true,
+                                static_cast<int>(intent));
+    AddTransferTrace(trace, local_endpoint_, replica, slices);
     std::optional<TransferFuture> future;
 
     if (replica.is_memory_replica()) {
@@ -2380,6 +2473,9 @@ std::optional<TransferFuture> TransferSubmitter::submitRangeRead(
 std::optional<TransferFuture> TransferSubmitter::submitRangeWrite(
     const Replica::Descriptor& replica, std::vector<Slice>& slices,
     uint64_t dst_offset, TransferIntent intent) {
+    transfer_trace::Scope trace(replica.is_memory_replica(), false,
+                                static_cast<int>(intent));
+    AddTransferTrace(trace, local_endpoint_, replica, slices);
     std::optional<TransferFuture> future;
 
     if (replica.is_memory_replica()) {

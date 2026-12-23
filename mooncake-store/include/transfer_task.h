@@ -24,6 +24,10 @@
 
 namespace mooncake {
 
+namespace transfer_trace {
+class State;
+}
+
 namespace store {
 class DeviceRelay;
 enum class DeviceRelayRoute;
@@ -100,7 +104,7 @@ inline std::ostream& operator<<(std::ostream& os,
  */
 class OperationState {
    public:
-    OperationState() = default;
+    OperationState();
     virtual ~OperationState() = default;
 
     // Non-copyable, non-movable
@@ -137,6 +141,12 @@ class OperationState {
     virtual void wait_for_completion() = 0;
 
    protected:
+    // Record under mutex_, then emit after releasing all operation locks.
+    void publish_transfer_trace(ErrorCode error_code,
+                                std::optional<bool> backend_terminal,
+                                bool timed_out = false) noexcept;
+    void emit_transfer_trace() noexcept;
+    std::shared_ptr<transfer_trace::State> transfer_trace_;
     std::optional<ErrorCode> result_ = std::nullopt;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
@@ -171,8 +181,12 @@ class MemcpyOperationState : public OperationState {
             std::lock_guard<std::mutex> lock(mutex_);
             assert(!result_.has_value());
             result_.emplace(error_code);
+            publish_transfer_trace(error_code, error_code == ErrorCode::OK
+                                                   ? std::optional<bool>(true)
+                                                   : std::nullopt);
         }
         cv_.notify_all();
+        emit_transfer_trace();
     }
 
     void wait_for_completion() override {
@@ -310,7 +324,10 @@ class TransferEngineOperationState : public OperationState {
      */
     void check_task_status();
 
-    void set_result_internal(ErrorCode error_code);
+    void set_result_internal(
+        ErrorCode error_code,
+        std::optional<bool> backend_terminal = std::nullopt,
+        bool timed_out = false);
 
     TransferEngine& engine_;
     mooncake::tent::TransferEngine* tent_engine_;
@@ -446,6 +463,8 @@ bool LocalMemcpyByDefault(bool tcp_only, bool hip_transport);
  * memcpy operations asynchronously.
  */
 class MemcpyWorkerPool {
+    friend class TransferTraceTestPeer;
+
    public:
     explicit MemcpyWorkerPool();
     ~MemcpyWorkerPool();

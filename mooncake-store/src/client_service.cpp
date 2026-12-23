@@ -1,3 +1,4 @@
+#include "transfer_trace.h"
 #include "client_service.h"
 #include "batch_put_trace.h"
 
@@ -1566,6 +1567,7 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
 std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     const std::vector<std::string>& object_keys,
     std::unordered_map<std::string, std::vector<Slice>>& slices) {
+    transfer_trace::BatchGetScope transfer_trace_scope;
     auto batched_query_results = BatchQuery(object_keys);
 
     // If any queries failed, return error results immediately for failed
@@ -1986,6 +1988,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     const std::vector<QueryResult>& query_results,
     std::unordered_map<std::string, std::vector<Slice>>& slices,
     bool group_by_target) {
+    transfer_trace::BatchGetScope transfer_trace_scope;
     if (!transfer_submitter_) {
         LOG(ERROR) << "TransferSubmitter not initialized";
         std::vector<tl::expected<void, ErrorCode>> results;
