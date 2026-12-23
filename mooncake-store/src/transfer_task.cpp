@@ -840,20 +840,38 @@ void MemcpyWorkerPool::workerThread() {
 
         // Execute the task if we have one
         if (task.state) {
+            auto* trace = task.state->transfer_trace_.get();
+            std::optional<transfer_trace::MemcpyPhases> phases;
+            if (trace) {
+                phases.emplace();
+                phases->dequeued_ns = trace->Now();
+            }
             // Devices this task enqueued copies on; each is waited for once,
             // after the last op, instead of once per op. The task completes
             // only after that wait, whichever way it ends: its buffers must
             // not be reused, or reported done, under a running DMA.
             std::vector<const device::AcceleratorDevice*> pending_devices;
-            auto wait_for_copies = [&pending_devices]() {
+            auto wait_for_copies = [&](bool cleanup = false) {
+                const bool timed = phases && !pending_devices.empty();
+                if (timed) {
+                    auto& start = cleanup ? phases->cleanup_sync_started_ns
+                                          : phases->sync_started_ns;
+                    start = trace->Now();
+                }
                 bool ok = true;
                 for (const auto* accelerator : pending_devices) {
                     if (!accelerator->SynchronizeCopies()) ok = false;
                 }
                 pending_devices.clear();
+                if (timed) {
+                    auto& end = cleanup ? phases->cleanup_sync_returned_ns
+                                        : phases->sync_returned_ns;
+                    end = trace->Now();
+                }
                 return ok;
             };
             try {
+                if (phases) phases->copy_started_ns = trace->Now();
                 bool ok = true;
                 auto runtime_accelerator =
                     device::GetAcceleratorRegistry().RuntimeAccelerators();
@@ -914,6 +932,7 @@ void MemcpyWorkerPool::workerThread() {
                         }
                     }
                 }
+                if (phases) phases->copy_returned_ns = trace->Now();
                 // Wait for every copy the task enqueued, also after a failed
                 // one.
                 if (!wait_for_copies()) {
@@ -925,17 +944,36 @@ void MemcpyWorkerPool::workerThread() {
                 VLOG(2) << "Memcpy task completed with "
                         << task.operations.size() << " operations"
                         << (ok ? "" : " (with GPU copy failure)");
-                task.state->set_completed(ok ? ErrorCode::OK
-                                             : ErrorCode::TRANSFER_FAIL);
+                task.state->set_completed_with_trace(
+                    ok ? ErrorCode::OK : ErrorCode::TRANSFER_FAIL,
+                    phases ? &*phases : nullptr);
             } catch (const std::exception& e) {
                 LOG(ERROR) << "Exception during async memcpy: " << e.what();
-                (void)wait_for_copies();
-                task.state->set_completed(ErrorCode::TRANSFER_FAIL);
+                (void)wait_for_copies(true);
+                task.state->set_completed_with_trace(
+                    ErrorCode::TRANSFER_FAIL, phases ? &*phases : nullptr);
             }
         }
     }
 
     VLOG(2) << "MemcpyWorkerPool worker thread exiting";
+}
+
+void MemcpyOperationState::set_completed_with_trace(
+    ErrorCode error_code, const transfer_trace::MemcpyPhases* local_memcpy) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        assert(!result_.has_value());
+        result_.emplace(error_code);
+        if (transfer_trace_)
+            transfer_trace_->Publish(static_cast<int>(error_code),
+                                     error_code == ErrorCode::OK
+                                         ? std::optional<bool>(true)
+                                         : std::nullopt,
+                                     false, local_memcpy);
+    }
+    cv_.notify_all();
+    emit_transfer_trace();
 }
 
 OperationState::OperationState() : transfer_trace_(transfer_trace::current) {

@@ -119,7 +119,8 @@ Each emitted `[STORE-TRANSFER-TRACE]` JSON object has `schema_version=1`.
 | `relay_fallback` | Whether the recorded relay task actually entered its Transfer Engine fallback |
 | `te_batch_id` | The engine's opaque batch ID, also present in existing engine timeout logs, or null before batch allocation |
 | `metadata_valid` | False when diagnostic metadata could not be represented completely |
-| `clock_valid` | False when a timestamp is zero or the event precedes its submission, invalidating duration calculations |
+| `clock_valid` | False when an observed timestamp is zero, precedes its submission, exceeds publication, or violates the order of observed local-copy phases |
+| `local_memcpy` | Nullable object containing CPU worker phase timestamps for a dequeued local memcpy task |
 
 Enable `MC_STORE_BATCH_PUT_TRACE` as well to obtain batch-put correlation IDs.
 Transfer tracing alone identifies `BatchGet` through a scope in both Client
@@ -143,6 +144,51 @@ that a transfer uses in-process memcpy. The `path` field records the path Store
 selected. Requested byte counts do not measure bytes successfully transferred.
 The records contain no raw keys, key hashes, buffer addresses or payloads.
 
+### Local memcpy worker phases
+
+With transfer tracing enabled, `local_memcpy` adds optional `CLOCK_MONOTONIC`
+timestamps to the same result record. Existing schema version 1 fields retain
+their meanings. A rejected task that never reaches the worker, or a transfer
+using another path, has `local_memcpy=null`.
+
+| Field within `local_memcpy` | Observation |
+| --- | --- |
+| `dequeued_ns` | Worker has removed the task from the FIFO and released the queue mutex |
+| `copy_started_ns` | Entry into the copy loop's preparation, before runtime lookup |
+| `copy_returned_ns` | Copy loop returned normally, including a reported copy failure that breaks the loop |
+| `sync_started_ns`, `sync_returned_ns` | Existing synchronization over the task's pending accelerator devices began and returned |
+| `cleanup_sync_started_ns`, `cleanup_sync_returned_ns` | Exception handler's existing synchronization began and returned |
+
+A phase that was not entered stays null. A call that throws has no return
+timestamp. Host-only tasks have no synchronization timestamps because they
+have no pending accelerator devices. A false synchronization result still has
+a return timestamp, while `error_code` reports the failure. If synchronization
+throws and the exception handler retries successfully, `sync_returned_ns` stays
+null and the cleanup pair records that second attempt. If cleanup also throws,
+the existing worker exception behavior remains unchanged and publication can
+be absent.
+
+Subtract `submit_ns` from `dequeued_ns` to measure submission through worker
+dequeue. This includes submission preparation and queue insertion as well as
+FIFO residence. The interval from dequeue to copy start contains worker setup.
+The copy interval includes runtime and pointer lookup, context selection,
+host memcpy, asynchronous submission, and any blocking copy fallback. The
+synchronization interval can contain waits over multiple accelerator devices,
+producer-stream dependencies, driver work and copying. These CPU intervals do
+not separate DMA execution from null-stream dependencies.
+
+For a normal device copy, compare `result_published_ns` with `sync_returned_ns`
+to observe the remaining time before result publication. For a host-only copy,
+use `copy_returned_ns`. Only subtract observed, ordered endpoints when
+`clock_valid=true`. A null endpoint cannot be treated as zero or inferred from
+a neighboring phase. A valid clock does not imply that all phases were observed.
+
+The worker collects these scalar values locally. The result publisher copies
+them once before its release store, and trace emission reads them after an
+acquire load. No new GPU events, stream dependencies, scheduling, synchronization
+calls or placement changes are introduced. When tracing is disabled, these
+markers do not read the clock or take additional locks.
+
 ### Result publication and backend lifetime
 
 `result_published_ns` marks publication into Store's operation state. It does not
@@ -164,8 +210,9 @@ ordering or timeout behavior is changed by this diagnostic.
 ### Coverage and observation cost
 
 The diagnostic covers the memory paths above. It does not trace scatter, file,
-NVMe-oF, metadata RPC or individual relay rounds. Store cannot observe backend
-dequeue timing here. Transfer Engine result publication follows the existing
+NVMe-oF, metadata RPC or individual relay rounds. The local-copy FIFO phase
+markers do not expose Transfer Engine backend dequeue timing. Transfer Engine
+result publication follows the existing
 polling or waiting behavior. A never-observed engine future, permanently blocked
 operation, process exit or failed logging can leave no result record. There is
 no watchdog and no independent observation of eventual DMA termination after a

@@ -26,6 +26,7 @@ namespace mooncake {
 
 namespace transfer_trace {
 class State;
+struct MemcpyPhases;
 }
 
 namespace store {
@@ -177,16 +178,7 @@ class MemcpyOperationState : public OperationState {
     }
 
     void set_completed(ErrorCode error_code) {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            assert(!result_.has_value());
-            result_.emplace(error_code);
-            publish_transfer_trace(error_code, error_code == ErrorCode::OK
-                                                   ? std::optional<bool>(true)
-                                                   : std::nullopt);
-        }
-        cv_.notify_all();
-        emit_transfer_trace();
+        set_completed_with_trace(error_code, nullptr);
     }
 
     void wait_for_completion() override {
@@ -197,6 +189,12 @@ class MemcpyOperationState : public OperationState {
     TransferStrategy get_strategy() const override {
         return TransferStrategy::LOCAL_MEMCPY;
     }
+
+   private:
+    friend class MemcpyWorkerPool;
+
+    void set_completed_with_trace(
+        ErrorCode error_code, const transfer_trace::MemcpyPhases* local_memcpy);
 };
 
 /**

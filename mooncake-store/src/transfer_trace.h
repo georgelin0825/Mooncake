@@ -46,6 +46,30 @@ struct Transfer {
     uint64_t slice_count = 0;
 };
 
+// Worker-local observations are copied once by the result publisher. Missing
+// phases stay null, including a call that threw before returning.
+struct MemcpyPhases {
+    std::optional<uint64_t> dequeued_ns;
+    std::optional<uint64_t> copy_started_ns;
+    std::optional<uint64_t> copy_returned_ns;
+    std::optional<uint64_t> sync_started_ns;
+    std::optional<uint64_t> sync_returned_ns;
+    std::optional<uint64_t> cleanup_sync_started_ns;
+    std::optional<uint64_t> cleanup_sync_returned_ns;
+
+    bool ClockValid(uint64_t begin, uint64_t end) const noexcept {
+        for (const auto& time :
+             {dequeued_ns, copy_started_ns, copy_returned_ns, sync_started_ns,
+              sync_returned_ns, cleanup_sync_started_ns,
+              cleanup_sync_returned_ns}) {
+            if (!time) continue;
+            if (!*time || *time < begin || *time > end) return false;
+            begin = *time;
+        }
+        return true;
+    }
+};
+
 struct Record {
     uint64_t task_id = 0;
     uint64_t parent_task_id = 0;
@@ -65,6 +89,7 @@ struct Record {
     uint64_t submit_ns = 0;
     uint64_t event_ns = 0;
     std::optional<uint64_t> result_published_ns;
+    std::optional<MemcpyPhases> local_memcpy;
     const char* event = "result_published";
     std::optional<int> error_code;
     std::optional<bool> backend_terminal;
@@ -125,6 +150,27 @@ inline std::string Format(const Record& r) {
     out << "],\"submit_ns\":" << r.submit_ns << ",\"event_ns\":" << r.event_ns
         << ",\"result_published_ns\":";
     Nullable(out, r.result_published_ns);
+    out << ",\"local_memcpy\":";
+    if (r.local_memcpy) {
+        const auto& phases = *r.local_memcpy;
+        out << "{\"dequeued_ns\":";
+        Nullable(out, phases.dequeued_ns);
+        out << ",\"copy_started_ns\":";
+        Nullable(out, phases.copy_started_ns);
+        out << ",\"copy_returned_ns\":";
+        Nullable(out, phases.copy_returned_ns);
+        out << ",\"sync_started_ns\":";
+        Nullable(out, phases.sync_started_ns);
+        out << ",\"sync_returned_ns\":";
+        Nullable(out, phases.sync_returned_ns);
+        out << ",\"cleanup_sync_started_ns\":";
+        Nullable(out, phases.cleanup_sync_started_ns);
+        out << ",\"cleanup_sync_returned_ns\":";
+        Nullable(out, phases.cleanup_sync_returned_ns);
+        out << '}';
+    } else {
+        out << "null";
+    }
     out << ",\"event\":\"" << r.event << "\",\"error_code\":";
     Nullable(out, r.error_code);
     out << ",\"backend_terminal\":";
@@ -189,22 +235,25 @@ class State : public std::enable_shared_from_this<State> {
         : record_(std::move(record)), config_(config), hooks_(hooks) {}
 
     // Submission metadata is initialized before the OperationState escapes to
-    // a worker. Only the atomic fields below change after that point.
+    // a worker. Worker observations live separately and are published once.
     Record& submission() noexcept { return record_; }
     const Record& submission() const noexcept { return record_; }
     void Bind() noexcept { bound_ = true; }
     void Unbind() noexcept { bound_ = false; }
     bool bound() const noexcept { return bound_; }
     void MarkFallback() noexcept { fallback_.store(true); }
+    uint64_t Now() const noexcept { return hooks_.now(); }
 
     // Called at the existing Store result publication point, under its mutex.
     // It records scalar values only and never formats or invokes the sink.
     void Publish(int error, std::optional<bool> terminal,
-                 bool timed_out = false) noexcept {
+                 bool timed_out = false,
+                 const MemcpyPhases* local_memcpy = nullptr) noexcept {
         if (publishing_.exchange(true)) return;
         error_ = error;
         terminal_ = terminal ? (*terminal ? 1 : 0) : -1;
         timed_out_ = timed_out;
+        if (local_memcpy) local_memcpy_ = *local_memcpy;
         published_ns_ = hooks_.now();
         published_.store(true, std::memory_order_release);
     }
@@ -222,6 +271,11 @@ class State : public std::enable_shared_from_this<State> {
             record.event_ns = published_ns_;
             record.clock_valid = record.submit_ns && record.event_ns &&
                                  record.event_ns >= record.submit_ns;
+            record.local_memcpy = local_memcpy_;
+            if (record.local_memcpy)
+                record.clock_valid = record.clock_valid &&
+                                     record.local_memcpy->ClockValid(
+                                         record.submit_ns, record.event_ns);
             record.result_published_ns = published_ns_;
             record.error_code = error_;
             if (terminal_ >= 0) record.backend_terminal = terminal_ == 1;
@@ -269,6 +323,7 @@ class State : public std::enable_shared_from_this<State> {
     int terminal_ = -1;
     bool timed_out_ = false;
     uint64_t published_ns_ = 0;
+    std::optional<MemcpyPhases> local_memcpy_;
 };
 
 inline EmissionScope::EmissionScope() noexcept : previous_(deferred_emission) {

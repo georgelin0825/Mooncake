@@ -419,5 +419,117 @@ TEST_F(TransferTraceTest, SinkExceptionsDoNotEscapePublicationOrScope) {
     });
 }
 
+TEST_F(TransferTraceTest, MissingMemcpyPhasesStayNull) {
+    Scope scope(true, true, 0, enabled, hooks);
+    SetPath("TRANSFER_ENGINE");
+    current->Bind();
+    current->Publish(0, true);
+    current->EmitPublished();
+    ASSERT_EQ(records.size(), 1);
+    EXPECT_FALSE(records[0].local_memcpy);
+    EXPECT_NE(Format(records[0]).find("\"local_memcpy\":null"),
+              std::string::npos);
+}
+
+TEST_F(TransferTraceTest, MemcpyPhaseSnapshotAndJsonOrderAreStable) {
+    Scope scope(true, false, 0, enabled, hooks);
+    current->Bind();
+    MemcpyPhases phases{110, 120, 130, 140, 150, std::nullopt, std::nullopt};
+    now_ns = 160;
+    current->Publish(0, true, false, &phases);
+    phases.dequeued_ns = 999;
+    current->EmitPublished();
+    ASSERT_EQ(records.size(), 1);
+    ASSERT_TRUE(records[0].local_memcpy);
+    EXPECT_EQ(records[0].local_memcpy->dequeued_ns, 110);
+    EXPECT_TRUE(records[0].clock_valid);
+    EXPECT_NE(Format(records[0])
+                  .find("\"local_memcpy\":{\"dequeued_ns\":110,"
+                        "\"copy_started_ns\":120,\"copy_returned_ns\":130,"
+                        "\"sync_started_ns\":140,\"sync_returned_ns\":150,"
+                        "\"cleanup_sync_started_ns\":null,"
+                        "\"cleanup_sync_returned_ns\":null}"),
+              std::string::npos);
+}
+
+TEST_F(TransferTraceTest, IncompleteMemcpyPhasesDoNotInventReturnTimes) {
+    Scope scope(true, false, 0, enabled, hooks);
+    current->Bind();
+    MemcpyPhases phases;
+    phases.dequeued_ns = 110;
+    phases.copy_started_ns = 120;
+    phases.cleanup_sync_started_ns = 130;
+    phases.cleanup_sync_returned_ns = 140;
+    now_ns = 150;
+    current->Publish(-1, std::nullopt, false, &phases);
+    current->EmitPublished();
+    ASSERT_EQ(records.size(), 1);
+    ASSERT_TRUE(records[0].local_memcpy);
+    EXPECT_FALSE(records[0].local_memcpy->copy_returned_ns);
+    EXPECT_FALSE(records[0].local_memcpy->sync_started_ns);
+    EXPECT_FALSE(records[0].local_memcpy->sync_returned_ns);
+    EXPECT_TRUE(records[0].clock_valid);
+}
+
+TEST_F(TransferTraceTest, InvalidMemcpyPhaseClocksBypassSlowThreshold) {
+    for (const uint64_t invalid : {0ULL, 99ULL, 109ULL, 201ULL}) {
+        Scope scope(true, false, 0, Config{true, UINT64_MAX}, hooks);
+        current->Bind();
+        MemcpyPhases phases;
+        phases.dequeued_ns = 110;
+        phases.copy_started_ns = invalid;
+        now_ns = 200;
+        current->Publish(0, true, false, &phases);
+        current->EmitPublished();
+        now_ns = 100;
+    }
+    ASSERT_EQ(records.size(), 4);
+    for (const auto& record : records) EXPECT_FALSE(record.clock_valid);
+}
+
+TEST_F(TransferTraceTest,
+       ConcurrentPublishersAndObserversKeepOnePhaseSnapshot) {
+    Scope scope(true, false, 0, enabled, hooks);
+    const auto state = current;
+    state->Bind();
+    now_ns = 200;
+    std::promise<void> start;
+    const auto ready = start.get_future().share();
+    std::atomic<int> completed{0};
+    std::vector<std::thread> threads;
+    for (int id = 0; id < 2; ++id) {
+        threads.emplace_back([state, ready, id, &completed] {
+            ready.wait();
+            MemcpyPhases phases;
+            phases.dequeued_ns = 110 + id;
+            phases.copy_started_ns = 120 + id;
+            phases.copy_returned_ns = 130 + id;
+            state->Publish(-1 - id, std::nullopt, false, &phases);
+            ++completed;
+        });
+    }
+    for (int id = 0; id < 8; ++id) {
+        threads.emplace_back([state, ready, &completed] {
+            ready.wait();
+            while (completed.load() != 2) {
+                state->EmitPublished();
+                std::this_thread::yield();
+            }
+            state->EmitPublished();
+        });
+    }
+    start.set_value();
+    for (auto& thread : threads) thread.join();
+    ASSERT_EQ(records.size(), 1);
+    ASSERT_TRUE(records[0].local_memcpy);
+    const int id = -1 - *records[0].error_code;
+    ASSERT_GE(id, 0);
+    ASSERT_LE(id, 1);
+    EXPECT_EQ(records[0].local_memcpy->dequeued_ns, 110 + id);
+    EXPECT_EQ(records[0].local_memcpy->copy_started_ns, 120 + id);
+    EXPECT_EQ(records[0].local_memcpy->copy_returned_ns, 130 + id);
+    EXPECT_TRUE(records[0].clock_valid);
+}
+
 }  // namespace
 }  // namespace mooncake::transfer_trace
