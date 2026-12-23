@@ -11,6 +11,11 @@ target_link_libraries(transfer_trace_test PRIVATE glog::glog gtest gtest_main
 add_test(NAME transfer_trace_test COMMAND transfer_trace_test)
 set_tests_properties(transfer_trace_test PROPERTIES TIMEOUT 60)
 
+add_executable(batch_put_from_config_test batch_put_from_config_test.cpp)
+target_link_libraries(batch_put_from_config_test PRIVATE glog::glog gtest
+                                                         gtest_main pthread)
+add_test(NAME batch_put_from_config_test COMMAND batch_put_from_config_test)
+
 function(add_store_test name)
   add_executable(${name} ${ARGN})
   target_include_directories(${name} PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})

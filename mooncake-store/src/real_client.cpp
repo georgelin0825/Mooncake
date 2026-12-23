@@ -31,6 +31,7 @@
 
 #include "real_client.h"
 #include "batch_put_trace.h"
+#include "batch_put_from_config.h"
 #include "http_body_limit.h"
 #include "embedded_master.h"
 #include "environ.h"
@@ -6233,8 +6234,10 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
         }
     }
 
-    // Call client BatchPut and return the vector<expected> directly
-    return client_->BatchPut(keys, ordered_batched_slices, config);
+    // Grouping changes transfer submission and failure sharing only. Keep the
+    // caller's replica/placement configuration and the empty stager unchanged.
+    return client_->BatchPut(keys, ordered_batched_slices, config, {},
+                             GetBatchPutFromConfig().group_by_target);
 }
 
 tl::expected<void, ErrorCode> RealClient::put_from_internal(

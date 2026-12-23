@@ -75,6 +75,60 @@ Soft-pin state is not persisted in snapshots or the HA OpLog; after recovery or
 Standby promotion, restored objects are ordinary cache until a later write
 explicitly enables soft pinning again.
 
+### Optional grouped submission for `RealClient::batch_put_from`
+
+`MC_STORE_BATCH_PUT_FROM_GROUP_BY_TARGET` enables the existing grouped-transfer
+path for `RealClient::batch_put_from`, including the Python binding and its
+dummy-client forwarding path. It defaults to `false`. Set the environment
+variable before the first call in each client process. The value is cached for
+that process.
+
+Accepted true values are `1`, `true`, `yes`, `on`, and `enable`. Accepted false
+values are `0`, `false`, `no`, `off`, and `disable`. Alphabetic values are
+case-insensitive and surrounding ASCII whitespace is ignored. An invalid or
+empty value logs a warning and keeps grouping disabled.
+
+```sh
+export MC_STORE_BATCH_PUT_FROM_GROUP_BY_TARGET=true
+```
+
+This option supplies the existing `group_by_target` argument to
+`Client::BatchPut`. The caller's `ReplicateConfig`, placement preferences,
+replica counts, session IDs, pinning, and empty staging callback are preserved.
+The existing rejection of `prefer_alloc_in_same_node` by `batch_put_from` also
+remains in effect. Other put, upsert, and multi-buffer entry points retain their
+existing behavior. Worker counts and transfer-stream settings are unchanged.
+
+After allocation, exact-size memory replicas are grouped by their full transfer
+endpoint. Each group receives one transfer submission and its replicas share
+the completion result. Size-mismatched replicas use the per-key path. NoF SSD
+and file-backed replicas retain their existing paths. Groups for different
+endpoints may be submitted in a different order.
+
+```{warning}
+Grouping broadens transfer failure propagation. A failed group submission or
+copy marks that memory replica as failed for every key in the group. Each key's
+final result still follows its replica policy, which may allow success through
+other replicas. The operation is not a batch transaction, and grouping does not
+preserve per-key transfer failure isolation.
+
+All source buffers must satisfy the existing producer-stream readiness contract
+when the grouped transfer starts. Follow the existing transfer-buffer lifetime
+requirements and keep buffers valid and unchanged until the underlying
+transfers no longer access them. A timeout can return `TRANSFER_FAIL` while
+engine requests remain busy and cleanup is deferred. That return alone does
+not make source buffers safe to reuse or release. Grouping preserves this
+existing timeout behavior.
+
+Local device copies share the group's initial stream-ordering event.
+Applications must not depend on a later per-key task observing producer work
+submitted after the group starts.
+```
+
+The grouping option can change queue occupancy and the wait experienced by
+other transfers. It is an opt-in evaluation feature. Performance gains and
+mixed get/put fairness require measurement on the intended workload.
+
 ### Managed Weight Revisions
 
 `MasterClient` and the Store client interface expose typed revision-management
