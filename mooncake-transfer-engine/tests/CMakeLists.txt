@@ -518,6 +518,11 @@ if(USE_HIP)
                                                   gtest_main)
   add_test(NAME hip_transport_test COMMAND hip_transport_test)
 
+  add_executable(hip_mapping_trace_test ${WORKSPACE}/hip_mapping_trace_test.cpp)
+  target_link_libraries(hip_mapping_trace_test PUBLIC transfer_engine gtest
+                                                       gtest_main)
+  add_test(NAME hip_mapping_trace_test COMMAND hip_mapping_trace_test)
+
   add_executable(hip_stream_pool_test ${WORKSPACE}/hip_stream_pool_test.cpp)
   target_link_libraries(hip_stream_pool_test PUBLIC transfer_engine gtest
                                                     gtest_main)

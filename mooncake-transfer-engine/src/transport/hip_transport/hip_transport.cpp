@@ -682,6 +682,8 @@ struct HipTransport::RemoteMapping {
     void* base = nullptr;
     uint64_t length = 0;
     std::string shm_name;
+    // Handle chunks imported (MC_HIP_MAPPING_TRACE only).
+    uint32_t chunks = 0;
     // Devices granted access through hipMemSetAccess (fabric only).
     uint64_t access_mask = 0;
     bool all_access = false;
@@ -703,7 +705,9 @@ struct HipTransport::RemoteMapping {
 };
 
 HipTransport::HipTransport()
-    : use_fabric_mem_(legacyPosixFdMode()),
+    : mapping_trace_(
+          hip_mapping_trace::ParseLimit(getenv("MC_HIP_MAPPING_TRACE"))),
+      use_fabric_mem_(legacyPosixFdMode()),
       fabric_export_(fabricExportEnabled()),
       access_all_devices_(envFlag("MC_UALOE_ACCESS_ALL_DEVICES")),
 #ifdef MC_HIP_HAS_MEMCPY_BATCH
@@ -742,6 +746,10 @@ HipTransport::~HipTransport() {
             if (!published.ipc_export.empty())
                 removeLocalIpcExport(base, published.ipc_export);
         }
+    }
+    if (mapping_trace_.dropped() > 0) {
+        LOG(INFO) << "HipTransport mapping trace: " << mapping_trace_.dropped()
+                  << " event(s) dropped over limit " << mapping_trace_.limit();
     }
     RWSpinlock::WriteGuard guard(remap_lock_);
     remap_entries_.clear();
@@ -1448,6 +1456,7 @@ int HipTransport::openMapping(const BufferDesc& entry, int local_device,
 
     auto result = std::make_shared<RemoteMapping>();
     result->kind = share.kind;
+    result->chunks = static_cast<uint32_t>(share.chunks.size());
     result->length = entry.length;
     result->shm_name = entry.shm_name;
     const auto start = std::chrono::steady_clock::now();
@@ -1543,24 +1552,106 @@ int HipTransport::mapBuffer(uint64_t target_id, const BufferDesc& entry,
         return 0;
     }
 
-    RWSpinlock::WriteGuard guard(remap_lock_);
+    std::vector<hip_mapping_trace::Record> trace;
+    const bool tracing = mapping_trace_.enabled();
+    int current_device = -1;
+    if (tracing && hipGetDevice(&current_device) != hipSuccess) {
+        (void)hipGetLastError();
+        current_device = -1;
+    }
+    int rc;
+    {
+        RWSpinlock::WriteGuard guard(remap_lock_);
+        rc = mapBufferLocked(target_id, entry, local_device, mapping,
+                             tracing ? &trace : nullptr, current_device);
+    }
+    for (const auto& record : trace) emitMappingTrace(record);
+    return rc;
+}
+
+int HipTransport::mapBufferLocked(
+    uint64_t target_id, const BufferDesc& entry, int local_device,
+    MappingPtr& mapping, std::vector<hip_mapping_trace::Record>* trace,
+    int current_device) {
+    const auto key = std::make_pair(target_id, entry.addr);
+    auto record = [&](hip_mapping_trace::Event event, int rc,
+                      const RemoteMapping* m) {
+        hip_mapping_trace::Record r;
+        r.event = event;
+        r.rc = rc;
+        r.target_id = target_id;
+        r.remote_addr = entry.addr;
+        r.length = entry.length;
+        r.generation = hip_mapping_trace::Digest(entry.shm_name);
+        r.local_device = local_device;
+        r.current_device = current_device;
+        if (m) {
+            r.kind = hip_share::kindName(m->kind);
+            r.chunks = m->chunks;
+            r.mapped_base = m->base;
+            r.mask_before = r.mask_after = m->access_mask;
+            r.all_before = r.all_after = m->all_access;
+        }
+        return r;
+    };
     auto& slot = remap_entries_[key];
     // A changed handle means the peer re-registered the range; in-flight
     // users keep the old mapping alive through their shared_ptr.
-    if (slot && slot->shm_name != entry.shm_name) slot.reset();
+    if (slot && slot->shm_name != entry.shm_name) {
+        if (trace) {
+            auto r = record(hip_mapping_trace::Event::kReplace, 0, slot.get());
+            r.old_generation = hip_mapping_trace::Digest(slot->shm_name);
+            trace->push_back(r);
+        }
+        slot.reset();
+    }
     if (!slot) {
         MappingPtr opened;
+        const auto start = std::chrono::steady_clock::now();
         int rc = openMapping(entry, local_device, opened);
+        if (trace) {
+            auto r = record(hip_mapping_trace::Event::kOpen, rc,
+                            rc ? nullptr : opened.get());
+            r.open_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - start)
+                            .count();
+            trace->push_back(r);
+        }
         if (rc) {
             remap_entries_.erase(key);
             return rc;
         }
         slot = std::move(opened);
     }
+    const bool had_access = slot->hasAccess(local_device);
+    auto grant = trace && !had_access
+                     ? record(hip_mapping_trace::Event::kGrant, 0, slot.get())
+                     : hip_mapping_trace::Record{};
     int rc = grantAccess(*slot, local_device);
+    if (trace && !had_access) {
+        grant.rc = rc;
+        grant.mask_after = slot->access_mask;
+        grant.all_after = slot->all_access;
+        trace->push_back(grant);
+    }
     if (rc) return rc;
     mapping = slot;
     return 0;
+}
+
+void HipTransport::emitMappingTrace(const hip_mapping_trace::Record& record) {
+    switch (mapping_trace_.Admit()) {
+        case hip_mapping_trace::Limiter::Verdict::kEmit:
+            LOG(INFO) << hip_mapping_trace::Format(record);
+            break;
+        case hip_mapping_trace::Limiter::Verdict::kFirstDrop:
+            LOG(INFO) << "HipTransport mapping trace: limit "
+                      << mapping_trace_.limit()
+                      << " reached, later events are only counted";
+            break;
+        case hip_mapping_trace::Limiter::Verdict::kDrop:
+            break;
+    }
 }
 
 int HipTransport::relocate(uint64_t& dest_addr, uint64_t length,

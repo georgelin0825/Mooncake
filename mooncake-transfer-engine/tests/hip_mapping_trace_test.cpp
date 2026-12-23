@@ -1,0 +1,106 @@
+#include "transport/hip_transport/hip_mapping_trace.h"
+
+#include <gtest/gtest.h>
+
+#include <thread>
+#include <vector>
+
+namespace mooncake::hip_mapping_trace {
+namespace {
+
+TEST(HipMappingTraceTest, LimitParsesWholeNumbersOnly) {
+    EXPECT_EQ(ParseLimit(nullptr), 0u);
+    EXPECT_EQ(ParseLimit(""), 0u);
+    EXPECT_EQ(ParseLimit("0"), 0u);
+    EXPECT_EQ(ParseLimit("256"), 256u);
+    for (const char* bad : {"-1", "+3", "10k", " 5", "5 ", "1e3", "0x10",
+                            "99999999999999999999"})
+        EXPECT_EQ(ParseLimit(bad), 0u) << bad;
+}
+
+TEST(HipMappingTraceTest, DigestTracksTheHandle) {
+    EXPECT_EQ(Digest("fabric:abc"), Digest("fabric:abc"));
+    EXPECT_NE(Digest("fabric:abc"), Digest("fabric:abd"));
+    EXPECT_EQ(Digest(""), 1469598103934665603ull);
+}
+
+TEST(HipMappingTraceTest, FormatCarriesEveryField) {
+    Record r;
+    r.event = Event::kGrant;
+    r.rc = -7;
+    r.target_id = 42;
+    r.remote_addr = 0x7f0000000000ull;
+    r.length = 1ull << 24;
+    r.kind = "fabric";
+    r.chunks = 3;
+    r.generation = 0x1234;
+    r.local_device = 1;
+    r.current_device = 0;
+    r.mapped_base = reinterpret_cast<void*>(0x5000);
+    r.mask_before = 0x1;
+    r.mask_after = 0x3;
+    const std::string line = Format(r);
+    for (const char* part :
+         {"event=grant", "rc=-7", "target=42", "remote=0x7f0000000000+16777216",
+          "kind=fabric", "chunks=3", "gen=0000000000001234",
+          "local_device=1", "current_device=0", "device_match=no",
+          "mask=0x1->0x3", "all=0->0"})
+        EXPECT_NE(line.find(part), std::string::npos) << part << " in " << line;
+}
+
+TEST(HipMappingTraceTest, DeviceMatchSaysUnknownWithoutCurrentDevice) {
+    Record r;
+    r.local_device = 2;
+    r.current_device = -1;
+    EXPECT_NE(Format(r).find("device_match=unknown"), std::string::npos);
+    r.current_device = 2;
+    EXPECT_NE(Format(r).find("device_match=yes"), std::string::npos);
+    r.event = Event::kReplace;
+    r.old_generation = 0xabc;
+    EXPECT_NE(Format(r).find("event=replace"), std::string::npos);
+    EXPECT_NE(Format(r).find("old_gen=0000000000000abc"), std::string::npos);
+}
+
+TEST(HipMappingTraceTest, ZeroLimitIsOff) {
+    Limiter limiter(0);
+    EXPECT_FALSE(limiter.enabled());
+}
+
+TEST(HipMappingTraceTest, LimiterEmitsThenMarksTheFirstDropOnce) {
+    Limiter limiter(2);
+    EXPECT_TRUE(limiter.enabled());
+    EXPECT_EQ(limiter.Admit(), Limiter::Verdict::kEmit);
+    EXPECT_EQ(limiter.Admit(), Limiter::Verdict::kEmit);
+    EXPECT_EQ(limiter.Admit(), Limiter::Verdict::kFirstDrop);
+    EXPECT_EQ(limiter.Admit(), Limiter::Verdict::kDrop);
+    EXPECT_EQ(limiter.Admit(), Limiter::Verdict::kDrop);
+    EXPECT_EQ(limiter.dropped(), 3u);
+}
+
+TEST(HipMappingTraceTest, LimiterCountsExactlyUnderContention) {
+    Limiter limiter(100);
+    std::atomic<int> emitted{0}, first{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t)
+        threads.emplace_back([&] {
+            for (int i = 0; i < 1000; ++i) {
+                switch (limiter.Admit()) {
+                    case Limiter::Verdict::kEmit:
+                        ++emitted;
+                        break;
+                    case Limiter::Verdict::kFirstDrop:
+                        ++first;
+                        break;
+                    case Limiter::Verdict::kDrop:
+                        break;
+                }
+            }
+        });
+    for (auto& t : threads) t.join();
+    EXPECT_EQ(emitted.load(), 100);
+    EXPECT_EQ(first.load(), 1);
+    EXPECT_EQ(limiter.dropped(), 8000u - 100u);
+}
+
+}  // namespace
+}  // namespace mooncake::hip_mapping_trace

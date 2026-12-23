@@ -19,6 +19,7 @@
 #include "topology.h"
 #include "transfer_metadata.h"
 #include "transport/transport.h"
+#include "transport/hip_transport/hip_mapping_trace.h"
 #include "transport/hip_transport/event_pool.h"
 #include "transport/hip_transport/stream_pool.h"
 
@@ -173,6 +174,15 @@ class HipTransport : public Transport {
     int mapBuffer(uint64_t target_id, const BufferDesc& entry, int local_device,
                   MappingPtr& mapping);
 
+    // mapBuffer's miss path; callers hold remap_lock_ for writing. Appends
+    // what changed to `trace` when it is not null.
+    int mapBufferLocked(uint64_t target_id, const BufferDesc& entry,
+                        int local_device, MappingPtr& mapping,
+                        std::vector<hip_mapping_trace::Record>* trace,
+                        int current_device);
+
+    void emitMappingTrace(const hip_mapping_trace::Record& record);
+
     int openMapping(const BufferDesc& entry, int local_device,
                     MappingPtr& mapping);
 
@@ -189,6 +199,7 @@ class HipTransport : public Transport {
     std::unordered_map<std::pair<uint64_t, uint64_t>, MappingPtr, PairHash>
         remap_entries_;
     RWSpinlock remap_lock_;
+    hip_mapping_trace::Limiter mapping_trace_;
     bool use_fabric_mem_;
     bool fabric_export_;
     bool access_all_devices_;
