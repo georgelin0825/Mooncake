@@ -46,6 +46,16 @@
 #endif
 #endif
 
+// Tags the relay copies made on this thread in the current scope with the
+// request they serve, for MC_RELAY_COPY_TRACE_MS.
+#if defined(USE_HIP) && defined(MC_HIP_HAS_MEMCPY_BATCH)
+#define RELAY_COPY_TRACE_SCOPE(path, request)                        \
+    device_relay_detail::RelayCopyTraceScope relay_copy_trace_scope( \
+        path, (request).requester, (request).sequence, (request).write)
+#else
+#define RELAY_COPY_TRACE_SCOPE(path, request) ((void)0)
+#endif
+
 namespace mooncake::store {
 
 namespace device_relay_detail {
@@ -341,6 +351,43 @@ class HipRelayBatchRuntime {
             return enabled;
         }();
         return use;
+    }
+    // MC_RELAY_COPY_TRACE_MS, read once per process; -1 is off.
+    int64_t TraceThresholdMs() const {
+        static const int64_t threshold =
+            device_relay_detail::RelayCopyTraceThresholdMs(
+                std::getenv("MC_RELAY_COPY_TRACE_MS"));
+        return threshold;
+    }
+    int64_t NowNs() const {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    void ReportTrace(const device_relay_detail::RelayCopyTrace& t) {
+        const auto us = [](int64_t ns) { return ns / 1000; };
+        LOG(WARNING) << "HIP relay copy trace: path="
+                     << (t.context.path[0] ? t.context.path : "-")
+                     << " requester="
+                     << (t.context.requester ? *t.context.requester : "-")
+                     << " seq=" << t.context.sequence
+                     << " write=" << t.context.write << " device=" << t.device
+                     << " batch=" << t.batch << " ok=" << t.ok
+                     << " skip_producer_event=" << t.skip_producer_event
+                     << " owner_ready_effective=" << t.owner_ready_effective
+                     << " pieces=" << t.pieces << " bytes=" << t.bytes
+                     << " bytes_overflow=" << t.bytes_overflow
+                     << " enqueue_calls=" << t.enqueue_calls
+                     << " total_us=" << us(t.total_ns)
+                     << " set_device_us=" << us(t.set_device_ns)
+                     << " init_us=" << us(t.init_ns)
+                     << " record_us=" << us(t.record_ns)
+                     << " wait_us=" << us(t.wait_ns)
+                     << " enqueue_sum_us=" << us(t.enqueue_sum_ns)
+                     << " enqueue_max_us=" << us(t.enqueue_max_ns)
+                     << " drain_us=" << us(t.drain_ns)
+                     << " clock=steady_clock begin_ns=" << t.begin_ns
+                     << " end_ns=" << t.end_ns;
     }
 };
 
@@ -1214,7 +1261,10 @@ class DeviceRelay::Impl {
         // as mapped here. The slot taken above only picks the device and
         // keeps the number of requests served at once where it was.
         if (trace.enabled) trace.device = staging.deviceId();
-        auto served = serveOneHop(segment, request, staging, trace);
+        auto served = [&] {
+            RELAY_COPY_TRACE_SCOPE("onehop", request);
+            return serveOneHop(segment, request, staging, trace);
+        }();
         if (!served) {
             // HIP copy failures reach here only after the stream settles.
             // Unknown completion keeps serve and its region guard active.
@@ -1259,6 +1309,7 @@ class DeviceRelay::Impl {
                     done = 0;
                 }
             }
+            RELAY_COPY_TRACE_SCOPE("owner-slot", request);
             if (request.write) {
                 if (!runEngine(segment, pieces, TransferRequest::READ,
                                trace.enabled ? &trace.engine_ns : nullptr)) {
@@ -1480,6 +1531,7 @@ class DeviceRelay::Impl {
                      const std::vector<Piece>& pieces, Clients& clients,
                      relay_phase_trace::Round& trace, bool source_ready) {
         DeviceRelayStaging& staging = *stagings_[slot.device];
+        RELAY_COPY_TRACE_SCOPE("requester-slot", request);
         if (request.write &&
             !copyPieces(staging, pieces, /*to_slot=*/true,
                         trace.enabled ? &trace.copy_in_ns : nullptr,

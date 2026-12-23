@@ -3,9 +3,12 @@
 #include <hip/hip_runtime_api.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -16,6 +19,70 @@ namespace mooncake::store::device_relay_detail {
 inline bool RelayUseBatch(const char* env) {
     return env == nullptr || (env[0] != '\0' && std::strcmp(env, "0") != 0);
 }
+
+// MC_RELAY_COPY_TRACE_MS: unset, empty or not a whole number >= 0 turns the
+// trace off (-1); N reports every copy call that took N ms or more.
+inline int64_t RelayCopyTraceThresholdMs(const char* env) {
+    if (env == nullptr || env[0] == '\0') return -1;
+    const char* end = env + std::strlen(env);
+    int64_t value = -1;
+    const auto result = std::from_chars(env, end, value);
+    if (result.ec != std::errc{} || result.ptr != end || value < 0) return -1;
+    return value;
+}
+
+// Who a copy is for, set by the caller around copyBatch on the same thread.
+struct RelayCopyTraceContext {
+    const char* path = "";  // "onehop", "owner-slot", "requester-slot"
+    const std::string* requester = nullptr;
+    uint64_t sequence = 0;
+    bool write = false;
+};
+
+inline RelayCopyTraceContext& CurrentRelayCopyTraceContext() {
+    thread_local RelayCopyTraceContext context;
+    return context;
+}
+
+class RelayCopyTraceScope {
+   public:
+    RelayCopyTraceScope(const char* path, const std::string& requester,
+                        uint64_t sequence, bool write)
+        : saved_(CurrentRelayCopyTraceContext()) {
+        CurrentRelayCopyTraceContext() = {path, &requester, sequence, write};
+    }
+    ~RelayCopyTraceScope() { CurrentRelayCopyTraceContext() = saved_; }
+    RelayCopyTraceScope(const RelayCopyTraceScope&) = delete;
+    RelayCopyTraceScope& operator=(const RelayCopyTraceScope&) = delete;
+
+   private:
+    RelayCopyTraceContext saved_;
+};
+
+// Host-side phase times of one Copy call, in nanoseconds. Nothing here
+// measures the device; drain_ns is how long the host waited for it.
+struct RelayCopyTrace {
+    RelayCopyTraceContext context;
+    int32_t device = -1;
+    bool batch = false;
+    bool ok = false;
+    bool skip_producer_event = false;
+    bool owner_ready_effective = false;
+    bool bytes_overflow = false;
+    size_t pieces = 0;
+    uint64_t bytes = 0;
+    size_t enqueue_calls = 0;
+    int64_t begin_ns = 0;
+    int64_t end_ns = 0;
+    int64_t total_ns = 0;
+    int64_t set_device_ns = 0;
+    int64_t init_ns = 0;  // stream/event creation, first call per device
+    int64_t record_ns = 0;
+    int64_t wait_ns = 0;
+    int64_t enqueue_sum_ns = 0;
+    int64_t enqueue_max_ns = 0;
+    int64_t drain_ns = 0;  // all Drain calls, retries included
+};
 
 // Internal to the HIP relay. Runtime supplies HIP calls and the retry wait so
 // CPU tests can exercise ordering and unresolved completion without a device.
@@ -63,20 +130,90 @@ class HipRelayBatchCopier {
     template <class Piece>
     bool CopyOwnerOneHop(int32_t device, const std::vector<Piece>& pieces,
                          bool buffers_ready_opt_in, bool direct) {
-        return CopyImpl(device, pieces, buffers_ready_opt_in && !direct);
+        const bool ready = buffers_ready_opt_in && !direct;
+        return CopyImpl(device, pieces, ready, ready);
     }
 
    private:
     template <class Piece>
     bool CopyImpl(int32_t device, const std::vector<Piece>& pieces,
-                  bool source_ready) {
+                  bool source_ready, bool owner_ready = false) {
         if (pieces.empty()) return true;
-        if (!Check(runtime_.SetDevice(device), "select copy device", device))
+        const int64_t threshold_ms = runtime_.TraceThresholdMs();
+        if (threshold_ms < 0)
+            return CopyPhases(device, pieces, source_ready, nullptr);
+        RelayCopyTrace trace;
+        trace.context = CurrentRelayCopyTraceContext();
+        trace.device = device;
+        trace.batch = runtime_.UseBatch();
+        trace.skip_producer_event = source_ready;
+        trace.owner_ready_effective = owner_ready;
+        trace.pieces = pieces.size();
+        for (const auto& piece : pieces) {
+            if (piece.length >
+                std::numeric_limits<uint64_t>::max() - trace.bytes) {
+                trace.bytes = std::numeric_limits<uint64_t>::max();
+                trace.bytes_overflow = true;
+            } else {
+                trace.bytes += piece.length;
+            }
+        }
+        trace.begin_ns = runtime_.NowNs();
+        trace.ok = CopyPhases(device, pieces, source_ready, &trace);
+        trace.end_ns = runtime_.NowNs();
+        trace.total_ns = trace.end_ns - trace.begin_ns;
+        // Division avoids overflowing an accepted large millisecond threshold.
+        if (trace.total_ns / 1000000 >= threshold_ms)
+            runtime_.ReportTrace(trace);
+        return trace.ok;
+    }
+
+   private:
+    // Runs `call` and, when tracing, adds its host time to `*slot`.
+    template <class Call>
+    auto Timed(RelayCopyTrace* trace, int64_t RelayCopyTrace::* slot,
+               Call&& call) {
+        if (!trace) return call();
+        const int64_t start = runtime_.NowNs();
+        auto result = call();
+        trace->*slot += runtime_.NowNs() - start;
+        return result;
+    }
+
+    hipError_t Enqueue(RelayCopyTrace* trace, void** dsts, void** srcs,
+                       size_t* sizes, size_t count, size_t* failed,
+                       hipStream_t stream) {
+        auto call = [&] {
+            return count == 1
+                       ? runtime_.CopyAsync(dsts[0], srcs[0], sizes[0], stream)
+                       : runtime_.CopyBatch(dsts, srcs, sizes, count, failed,
+                                            stream);
+        };
+        if (!trace) return call();
+        const int64_t start = runtime_.NowNs();
+        const hipError_t error = call();
+        const int64_t spent = runtime_.NowNs() - start;
+        trace->enqueue_sum_ns += spent;
+        trace->enqueue_max_ns = std::max(trace->enqueue_max_ns, spent);
+        ++trace->enqueue_calls;
+        return error;
+    }
+
+    template <class Piece>
+    bool CopyPhases(int32_t device, const std::vector<Piece>& pieces,
+                    bool source_ready, RelayCopyTrace* trace) {
+        if (!Check(Timed(trace, &RelayCopyTrace::set_device_ns,
+                         [&] { return runtime_.SetDevice(device); }),
+                   "select copy device", device))
             return false;
         auto& entry = entries_[device];
         if (!entry.stream) {
             hipStream_t stream = nullptr;
-            if (!Check(runtime_.CreateStream(&stream, hipStreamNonBlocking),
+            if (!Check(Timed(trace, &RelayCopyTrace::init_ns,
+                             [&] {
+                                 return runtime_.CreateStream(
+                                     &stream, hipStreamNonBlocking);
+                             }),
                        "create stream", device))
                 return false;
             entry.stream = stream;
@@ -84,19 +221,29 @@ class HipRelayBatchCopier {
         if (!source_ready) {
             if (!entry.event) {
                 hipEvent_t event = nullptr;
-                if (!Check(runtime_.CreateEvent(&event, hipEventDisableTiming),
+                if (!Check(Timed(trace, &RelayCopyTrace::init_ns,
+                                 [&] {
+                                     return runtime_.CreateEvent(
+                                         &event, hipEventDisableTiming);
+                                 }),
                            "create event", device))
                     return false;
                 entry.event = event;
             }
             // Only previously submitted producer work orders this batch. Later
             // null-stream work has no implicit dependency on this stream.
-            // Producers on other non-blocking streams still require the
-            // caller's existing fence before submission (ATOM uses
-            // producer_fenced=1).
-            if (!Check(runtime_.RecordEvent(entry.event, nullptr),
+            // Other non-blocking producers still require the caller's fence.
+            if (!Check(Timed(trace, &RelayCopyTrace::record_ns,
+                             [&] {
+                                 return runtime_.RecordEvent(entry.event,
+                                                             nullptr);
+                             }),
                        "record event", device) ||
-                !Check(runtime_.WaitEvent(entry.stream, entry.event, 0),
+                !Check(Timed(trace, &RelayCopyTrace::wait_ns,
+                             [&] {
+                                 return runtime_.WaitEvent(entry.stream,
+                                                           entry.event, 0);
+                             }),
                        "wait event", device))
                 return false;
         }
@@ -118,11 +265,11 @@ class HipRelayBatchCopier {
             // submissions; what was queued before it is drained, never
             // resubmitted.
             for (size_t i = 0; ok && i < pieces.size(); ++i) {
-                ok = Check(runtime_.CopyAsync(dsts[i], srcs[i], sizes[i],
-                                              entry.stream),
+                ok = Check(Enqueue(trace, &dsts[i], &srcs[i], &sizes[i], 1,
+                                   nullptr, entry.stream),
                            "enqueue piece copy", device);
             }
-            return Drain(entry.stream, device) && ok;
+            return Drain(entry.stream, device, trace) && ok;
         }
         for (size_t begin = 0; ok && begin < pieces.size();
              begin += kMaxCopiesPerBatch) {
@@ -130,32 +277,27 @@ class HipRelayBatchCopier {
                 std::min(kMaxCopiesPerBatch, pieces.size() - begin);
             size_t failed = count;
             const hipError_t error =
-                count == 1
-                    ? runtime_.CopyAsync(dsts[begin], srcs[begin], sizes[begin],
-                                         entry.stream)
-                    : runtime_.CopyBatch(
-                          dsts.data() + begin, srcs.data() + begin,
-                          sizes.data() + begin, count, &failed, entry.stream);
+                Enqueue(trace, dsts.data() + begin, srcs.data() + begin,
+                        sizes.data() + begin, count, &failed, entry.stream);
             if (Check(error, "enqueue copy", device)) continue;
             // A failed submission can have queued a prefix. Confirm its
             // completion before retrying the refused suffix. An uncertain
             // drain is never followed by a retry, even if it later settles.
-            if (!Drain(entry.stream, device)) return false;
+            if (!Drain(entry.stream, device, trace)) return false;
             // An unspecified failed index retries the whole chunk only
             // after the successful drain. The source-readiness contract
             // keeps its bytes unchanged, so these settled writes are safe
             // to repeat.
             for (size_t i = begin + (failed < count ? failed : 0);
                  ok && i < begin + count; ++i) {
-                ok = Check(runtime_.CopyAsync(dsts[i], srcs[i], sizes[i],
-                                              entry.stream),
+                ok = Check(Enqueue(trace, &dsts[i], &srcs[i], &sizes[i], 1,
+                                   nullptr, entry.stream),
                            "enqueue suffix copy", device);
             }
         }
-        return Drain(entry.stream, device) && ok;
+        return Drain(entry.stream, device, trace) && ok;
     }
 
-   private:
     // hipMemcpyBatchAsync faults inside the runtime above this many copies.
     static constexpr size_t kMaxCopiesPerBatch = 8192;
     struct Entry {
@@ -170,7 +312,15 @@ class HipRelayBatchCopier {
         return false;
     }
 
-    bool Drain(hipStream_t stream, int32_t device) {
+    bool Drain(hipStream_t stream, int32_t device, RelayCopyTrace* trace) {
+        if (!trace) return DrainStream(stream, device);
+        const int64_t start = runtime_.NowNs();
+        const bool drained = DrainStream(stream, device);
+        trace->drain_ns += runtime_.NowNs() - start;
+        return drained;
+    }
+
+    bool DrainStream(hipStream_t stream, int32_t device) {
         auto error = runtime_.Synchronize(stream);
         if (error == hipSuccess) return true;
         Check(error, "completion unknown, retaining buffers", device);

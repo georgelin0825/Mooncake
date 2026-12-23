@@ -73,6 +73,7 @@ class FakeHipRuntime {
     hipError_t Synchronize(hipStream_t) {
         std::lock_guard lock(mutex_);
         events_.push_back("sync");
+        clock_ns_ += sync_cost_ns;
         const hipError_t result = next_sync_ < sync_results.size()
                                       ? sync_results[next_sync_++]
                                       : hipSuccess;
@@ -108,6 +109,32 @@ class FakeHipRuntime {
         std::lock_guard lock(mutex_);
         return copy_streams_;
     }
+    int64_t TraceThresholdMs() const { return trace_threshold_ms; }
+    // Each reading advances the fake clock by 1 ns; a drain adds
+    // sync_cost_ns.
+    int64_t NowNs() {
+        std::lock_guard lock(mutex_);
+        ++clock_reads_;
+        return ++clock_ns_;
+    }
+    void ReportTrace(const RelayCopyTrace& trace) {
+        std::lock_guard lock(mutex_);
+        traces_.push_back(trace);
+        requesters_.push_back(trace.context.requester ? *trace.context.requester
+                                                      : std::string("-"));
+    }
+    std::vector<RelayCopyTrace> Traces() {
+        std::lock_guard lock(mutex_);
+        return traces_;
+    }
+    std::vector<std::string> TraceRequesters() {
+        std::lock_guard lock(mutex_);
+        return requesters_;
+    }
+    size_t ClockReads() {
+        std::lock_guard lock(mutex_);
+        return clock_reads_;
+    }
 
     bool WaitForRetries(size_t count) {
         std::unique_lock lock(mutex_);
@@ -142,7 +169,9 @@ class FakeHipRuntime {
     bool gate_retries = false;
     bool alive = true;
     bool use_batch = true;
-    size_t async_fail_at = 0;
+    size_t async_fail_at = 0;  // 1-based CopyAsync call to refuse; 0: none
+    int64_t trace_threshold_ms = -1;
+    int64_t sync_cost_ns = 0;
     int current_device = 0;
 
    private:
@@ -167,6 +196,10 @@ class FakeHipRuntime {
     size_t permits_ = 0;
     size_t async_calls_ = 0;
     std::vector<hipStream_t> copy_streams_;
+    int64_t clock_ns_ = 0;
+    size_t clock_reads_ = 0;
+    std::vector<RelayCopyTrace> traces_;
+    std::vector<std::string> requesters_;
 };
 
 using Events = std::vector<std::string>;
@@ -849,6 +882,231 @@ TEST_F(HipRelayBatchCopyTest,
     EXPECT_EQ(std::count(events.begin(), events.end(), "async 4"), 3);
     EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 2);
     EXPECT_EQ(std::count(events.begin(), events.end(), "record null"), 0);
+}
+
+TEST(HipRelayCopyTraceTest, ThresholdParsesOnlyWholeNonNegativeMs) {
+    EXPECT_EQ(RelayCopyTraceThresholdMs(nullptr), -1);
+    EXPECT_EQ(RelayCopyTraceThresholdMs(""), -1);
+    EXPECT_EQ(RelayCopyTraceThresholdMs("x"), -1);
+    EXPECT_EQ(RelayCopyTraceThresholdMs("-1"), -1);
+    EXPECT_EQ(RelayCopyTraceThresholdMs("5ms"), -1);
+    EXPECT_EQ(RelayCopyTraceThresholdMs("0"), 0);
+    EXPECT_EQ(RelayCopyTraceThresholdMs("100"), 100);
+}
+
+TEST_F(HipRelayBatchCopyTest, TraceOffReadsNoClockAndReportsNothing) {
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.Copy(0, Pieces()));
+    EXPECT_EQ(runtime.ClockReads(), 0u);
+    EXPECT_TRUE(runtime.Traces().empty());
+}
+
+TEST_F(HipRelayBatchCopyTest, TraceLeavesTheCallSequenceUnchanged) {
+    runtime.use_batch = false;
+    Copier plain(runtime);
+    EXPECT_TRUE(plain.Copy(1, Pieces()));
+    const auto expected = runtime.Events();
+    FakeHipRuntime traced_runtime;
+    traced_runtime.use_batch = false;
+    traced_runtime.trace_threshold_ms = 0;
+    Copier traced(traced_runtime);
+    EXPECT_TRUE(traced.Copy(1, Pieces()));
+    EXPECT_EQ(traced_runtime.Events(), expected);
+}
+
+TEST_F(HipRelayBatchCopyTest, TraceReportsPhasesAndRequestContext) {
+    runtime.use_batch = false;
+    runtime.trace_threshold_ms = 0;
+    runtime.sync_cost_ns = 5000000;
+    const std::string requester = "p-requester";
+    Copier copier(runtime);
+    {
+        RelayCopyTraceScope scope("onehop", requester, 42, true);
+        EXPECT_TRUE(copier.Copy(2, Pieces()));
+    }
+    const auto traces = runtime.Traces();
+    ASSERT_EQ(traces.size(), 1u);
+    const auto& t = traces[0];
+    EXPECT_STREQ(t.context.path, "onehop");
+    EXPECT_EQ(runtime.TraceRequesters()[0], requester);
+    EXPECT_EQ(t.context.sequence, 42u);
+    EXPECT_TRUE(t.context.write);
+    EXPECT_EQ(t.device, 2);
+    EXPECT_FALSE(t.batch);
+    EXPECT_TRUE(t.ok);
+    EXPECT_EQ(t.pieces, 3u);
+    EXPECT_EQ(t.bytes, 3 * sizeof(source));
+    EXPECT_EQ(t.enqueue_calls, 3u);
+    EXPECT_GE(t.drain_ns, 5000000);
+    EXPECT_LT(t.drain_ns, 5000100);
+    EXPECT_GT(t.set_device_ns, 0);
+    EXPECT_GT(t.init_ns, 0);
+    EXPECT_GT(t.record_ns, 0);
+    EXPECT_GT(t.wait_ns, 0);
+    EXPECT_GE(t.enqueue_sum_ns, t.enqueue_max_ns);
+    EXPECT_GT(t.enqueue_max_ns, 0);
+    EXPECT_GE(t.total_ns, t.set_device_ns + t.init_ns + t.record_ns +
+                              t.wait_ns + t.enqueue_sum_ns + t.drain_ns);
+    EXPECT_STREQ(CurrentRelayCopyTraceContext().path, "");
+}
+
+TEST_F(HipRelayBatchCopyTest, TraceThresholdSkipsFastCalls) {
+    runtime.trace_threshold_ms = 1;
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.Copy(0, Pieces()));
+    EXPECT_TRUE(runtime.Traces().empty());
+    runtime.sync_cost_ns = 2000000;
+    EXPECT_TRUE(copier.Copy(0, Pieces()));
+    ASSERT_EQ(runtime.Traces().size(), 1u);
+    EXPECT_TRUE(runtime.Traces()[0].batch);
+    EXPECT_EQ(runtime.Traces()[0].enqueue_calls, 1u);
+}
+
+TEST_F(HipRelayBatchCopyTest, TraceCountsRetriedSuffixAndBothDrains) {
+    runtime.trace_threshold_ms = 0;
+    runtime.sync_cost_ns = 1000;
+    runtime.fail = "batch";
+    runtime.fail_index = 1;
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.Copy(0, Pieces()));
+    ASSERT_EQ(runtime.Traces().size(), 1u);
+    const auto t = runtime.Traces()[0];
+    EXPECT_EQ(t.enqueue_calls, 3u);  // the batch, then two suffix pieces
+    EXPECT_GE(t.drain_ns, 2000);
+    EXPECT_TRUE(t.ok);
+}
+
+TEST_F(HipRelayBatchCopyTest, TraceReportsFailedCallWithoutContext) {
+    runtime.trace_threshold_ms = 0;
+    runtime.fail = "record";
+    Copier copier(runtime);
+    EXPECT_FALSE(copier.Copy(0, Pieces()));
+    ASSERT_EQ(runtime.Traces().size(), 1u);
+    const auto t = runtime.Traces()[0];
+    EXPECT_FALSE(t.ok);
+    EXPECT_EQ(t.enqueue_calls, 0u);
+    EXPECT_EQ(t.drain_ns, 0);
+    EXPECT_STREQ(t.context.path, "");
+    EXPECT_EQ(runtime.TraceRequesters()[0], "-");
+}
+
+TEST(HipRelayCopyTraceTest, NestedScopesRestoreTheOuterContext) {
+    const std::string outer = "outer", inner = "inner";
+    {
+        RelayCopyTraceScope a("owner-slot", outer, 1, false);
+        {
+            RelayCopyTraceScope b("onehop", inner, 2, true);
+            EXPECT_EQ(*CurrentRelayCopyTraceContext().requester, inner);
+        }
+        EXPECT_STREQ(CurrentRelayCopyTraceContext().path, "owner-slot");
+        EXPECT_EQ(*CurrentRelayCopyTraceContext().requester, outer);
+        EXPECT_EQ(CurrentRelayCopyTraceContext().sequence, 1u);
+    }
+    EXPECT_EQ(CurrentRelayCopyTraceContext().requester, nullptr);
+}
+
+TEST(HipRelayCopyTraceTest, ThresholdRejectsOverflowWithoutMultiplication) {
+    EXPECT_EQ(RelayCopyTraceThresholdMs("9223372036854775808"), -1);
+    EXPECT_EQ(RelayCopyTraceThresholdMs("999999999999999999999999999"), -1);
+    EXPECT_EQ(RelayCopyTraceThresholdMs(" 1"), -1);
+    EXPECT_EQ(RelayCopyTraceThresholdMs("1 "), -1);
+    EXPECT_EQ(RelayCopyTraceThresholdMs("9223372036854775807"),
+              std::numeric_limits<int64_t>::max());
+}
+
+TEST_F(HipRelayBatchCopyTest, LargeTraceThresholdDoesNotOverflow) {
+    runtime.trace_threshold_ms = std::numeric_limits<int64_t>::max();
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.Copy(0, Pieces()));
+    EXPECT_TRUE(runtime.Traces().empty());
+}
+
+TEST_F(HipRelayBatchCopyTest, TraceReadinessMatrixKeepsTheHipSequence) {
+    for (const bool batch : {false, true}) {
+        for (int mode = 0; mode < 5; ++mode) {
+            SCOPED_TRACE(::testing::Message() << batch << "/" << mode);
+            const auto invoke = [&](Copier& copier) {
+                if (mode == 0) return copier.Copy(0, Pieces());
+                if (mode == 1) return copier.CopyInFromReadySource(0, Pieces());
+                return copier.CopyOwnerOneHop(0, Pieces(), mode != 4,
+                                              mode == 3);
+            };
+            FakeHipRuntime plain_runtime, traced_runtime;
+            plain_runtime.use_batch = traced_runtime.use_batch = batch;
+            traced_runtime.trace_threshold_ms = 0;
+            Copier plain(plain_runtime), traced(traced_runtime);
+            EXPECT_TRUE(invoke(plain));
+            EXPECT_TRUE(invoke(traced));
+            EXPECT_EQ(plain_runtime.Events(), traced_runtime.Events());
+            EXPECT_EQ(plain_runtime.ClockReads(), 0u);
+            ASSERT_EQ(traced_runtime.Traces().size(), 1u);
+            const auto trace = traced_runtime.Traces()[0];
+            const bool skip = mode == 1 || mode == 2;
+            EXPECT_EQ(trace.skip_producer_event, skip);
+            EXPECT_EQ(trace.owner_ready_effective, mode == 2);
+            EXPECT_EQ(trace.record_ns == 0, skip);
+            EXPECT_EQ(trace.wait_ns == 0, skip);
+            EXPECT_EQ(trace.total_ns, trace.end_ns - trace.begin_ns);
+            EXPECT_GT(trace.begin_ns, 0);
+            EXPECT_FALSE(trace.bytes_overflow);
+        }
+    }
+}
+
+TEST_F(HipRelayBatchCopyTest, TraceRecordsFailedInitialization) {
+    for (const auto* failed : {"stream", "event"}) {
+        SCOPED_TRACE(failed);
+        FakeHipRuntime failed_runtime;
+        failed_runtime.fail = failed;
+        failed_runtime.trace_threshold_ms = 0;
+        Copier copier(failed_runtime);
+        EXPECT_FALSE(copier.Copy(0, Pieces()));
+        ASSERT_EQ(failed_runtime.Traces().size(), 1u);
+        const auto trace = failed_runtime.Traces()[0];
+        EXPECT_FALSE(trace.ok);
+        EXPECT_GT(trace.init_ns, 0);
+        EXPECT_EQ(trace.enqueue_calls, 0u);
+    }
+}
+
+TEST_F(HipRelayBatchCopyTest, ReadyOwnerTraceWaitsForUnknownCompletion) {
+    runtime.trace_threshold_ms = 0;
+    runtime.use_batch = false;
+    runtime.sync_results = {hipErrorUnknown, hipSuccess};
+    runtime.gate_retries = true;
+    runtime.defer_payload = true;
+    auto worker = std::async(std::launch::async, [&] {
+        Copier copier(runtime);
+        return copier.CopyOwnerOneHop(0, Pieces(), true, false);
+    });
+    EXPECT_TRUE(runtime.WaitForRetries(1));
+    EXPECT_TRUE(runtime.Traces().empty());
+    EXPECT_EQ(runtime.PendingCopies(), 3u);
+    EXPECT_EQ(worker.wait_for(std::chrono::milliseconds(0)),
+              std::future_status::timeout);
+    runtime.PermitRetries(SIZE_MAX);
+    EXPECT_FALSE(worker.get());
+    ASSERT_EQ(runtime.Traces().size(), 1u);
+    const auto trace = runtime.Traces()[0];
+    EXPECT_FALSE(trace.ok);
+    EXPECT_TRUE(trace.owner_ready_effective);
+    EXPECT_TRUE(trace.skip_producer_event);
+    EXPECT_EQ(trace.enqueue_calls, 3u);
+    EXPECT_EQ(runtime.PendingCopies(), 0u);
+}
+
+TEST_F(HipRelayBatchCopyTest, TraceByteCounterSaturatesOnInvalidHugeInput) {
+    runtime.trace_threshold_ms = 0;
+    runtime.fail = "device";
+    auto pieces = Pieces(2);
+    pieces[0].length = std::numeric_limits<uint64_t>::max();
+    pieces[1].length = 1;
+    Copier copier(runtime);
+    EXPECT_FALSE(copier.Copy(0, pieces));
+    ASSERT_EQ(runtime.Traces().size(), 1u);
+    EXPECT_TRUE(runtime.Traces()[0].bytes_overflow);
+    EXPECT_EQ(runtime.Traces()[0].bytes, std::numeric_limits<uint64_t>::max());
+    EXPECT_EQ(runtime.Traces()[0].enqueue_calls, 0u);
 }
 
 }  // namespace
