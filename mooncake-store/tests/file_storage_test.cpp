@@ -1,3 +1,8 @@
+// Opens the RegisteredPinnedMemoryManager constructor that takes fake pin
+// operations.
+#define MOONCAKE_STORE_TEST
+#include "../src/registered_pinned_memory.h"
+
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
@@ -57,6 +62,16 @@ void SetEnv(const std::string& key, const std::string& value) {
 }
 
 void UnsetEnv(const std::string& key) { unsetenv(key.c_str()); }
+
+// Pages this process has pinned, in KiB (VmPin).
+static long PinnedKib() {
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.rfind("VmPin:", 0) == 0) return std::stol(line.substr(6));
+    }
+    return -1;
+}
 
 // Commit another offload after grouping but before this batch reaches the
 // backend. This deterministically exercises the duplicate race from #4097
@@ -1640,6 +1655,8 @@ class FileStorageTest : public ::testing::Test {
         UnsetEnv("MOONCAKE_OFFLOAD_FILE_STORAGE_PATH");
         UnsetEnv("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES");
         UnsetEnv("MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE");
+        UnsetEnv("MOONCAKE_OFFLOAD_PIN_STAGING");
+        UnsetEnv("MOONCAKE_OFFLOAD_STAGING_WAIT_MS");
         UnsetEnv("MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES");
         UnsetEnv("MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT");
         UnsetEnv("MOONCAKE_SCANMETA_ITERATOR_KEYS_LIMIT");
@@ -1917,6 +1934,79 @@ class FileStorageTest : public ::testing::Test {
         return fileStorage.draining_.load();
     }
 
+    // Stands in for the GPU runtime's host registration.
+    struct FakePins {
+        static inline bool allow_pin = true;
+        static inline bool allow_unpin = true;
+        static inline std::atomic<int> pins{0};
+        static inline std::atomic<int> unpins{0};
+        static inline void* base = nullptr;
+        static inline size_t size = 0;
+        // Staging's io_uring registration, sampled at each call.
+        static inline long locked_at_pin = 0;
+        static inline long locked_at_unpin = 0;
+
+        // One per test: a manager keeps a range it could not unpin reserved,
+        // and a later test may get the same address.
+        static inline std::unique_ptr<RegisteredPinnedMemoryManager> manager;
+
+        static void Reset() {
+            allow_pin = allow_unpin = true;
+            pins = unpins = 0;
+            manager = NewManager();
+            base = nullptr;
+            size = 0;
+        }
+        static std::unique_ptr<RegisteredPinnedMemoryManager> NewManager() {
+            return std::make_unique<RegisteredPinnedMemoryManager>(
+                RegisteredPinnedMemoryConfig{1ULL << 30},
+                RegisteredPinnedMemoryManager::PinOps{
+                    [](void* addr, size_t bytes, std::string* error) {
+                        if (!allow_pin) {
+                            *error = "refused";
+                            return false;
+                        }
+                        ++pins;
+                        base = addr;
+                        size = bytes;
+                        locked_at_pin = PinnedKib();
+                        return true;
+                    },
+                    [](void* addr, std::string* error) {
+                        EXPECT_EQ(addr, base);
+                        // The memory must still be there.
+                        static_cast<volatile char*>(addr)[size - 1] = 1;
+                        locked_at_unpin = PinnedKib();
+                        if (!allow_unpin) {
+                            *error = "refused";
+                            return RegisteredPinnedMemoryManager::
+                                UnregisterResult::kError;
+                        }
+                        ++unpins;
+                        return RegisteredPinnedMemoryManager::UnregisterResult::
+                            kSuccess;
+                    }});
+        }
+        static std::shared_ptr<RegisteredPinnedRegion> Pin(void* addr,
+                                                           size_t bytes) {
+            return manager->try_pin(addr, bytes, "test staging");
+        }
+    };
+
+    static std::unique_ptr<FileStorage> MakePinnedStorage(
+        const FileStorageConfig& config,
+        const std::shared_ptr<Client>& client = nullptr,
+        const std::string& endpoint = "localhost:9003",
+        bool (*uring_supported)() = [] { return true; }) {
+        return std::unique_ptr<FileStorage>(
+            new FileStorage(config, client, endpoint, nullptr, uring_supported,
+                            &FakePins::Pin));
+    }
+
+    static size_t StagingWaiters(FileStorage& fileStorage) {
+        return fileStorage.staging_wait_queue_->waiters();
+    }
+
     static void* StagingBufferBase(FileStorage& fileStorage) {
         return fileStorage.client_buffer_allocator_->getBase();
     }
@@ -1945,6 +2035,18 @@ class FileStorageTest : public ::testing::Test {
     static tl::expected<void, ErrorCode> InitStorageBackend(
         FileStorage& fileStorage) {
         return fileStorage.storage_backend_->Init();
+    }
+
+    static void Store(FileStorage& fileStorage, const std::string& key,
+                      std::string& value) {
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        batch.emplace(key,
+                      std::vector<Slice>{Slice{value.data(), value.size()}});
+        auto stored = fileStorage.storage_backend_->BatchOffload(
+            batch,
+            [](const std::vector<std::string>&,
+               std::vector<StorageObjectMetadata>&) { return ErrorCode::OK; });
+        ASSERT_TRUE(stored) << stored.error();
     }
 
     // Reads values of several sizes back from the offset allocator backend
@@ -2901,16 +3003,6 @@ TEST_F(FileStorageTest, UringUnavailableFallsBackToPosixOffsetAllocator) {
     RunUringFallbackScenario(StorageBackendType::kOffsetAllocator);
 }
 
-// Pages this process has pinned, in KiB (VmPin).
-static long PinnedKib() {
-    std::ifstream status("/proc/self/status");
-    std::string line;
-    while (std::getline(status, line)) {
-        if (line.rfind("VmPin:", 0) == 0) return std::stol(line.substr(6));
-    }
-    return -1;
-}
-
 // With io_uring, FileStorage pins its staging buffer as the fixed buffer. The
 // destructor must unpin it before the buffer is freed.
 TEST_F(FileStorageTest, UringStagingBufferUnpinnedOnDestruction) {
@@ -3019,6 +3111,334 @@ TEST_F(FileStorageTest, BatchGetUsesPinnedArenaAndFallsBackWhenFull) {
                         sizes[i]),
             batch_data.at(keys[i]));
     }
+}
+
+TEST_F(FileStorageTest, PinStagingPinsOnceAndUnpinsBeforeTheMemoryIsFreed) {
+    FakePins::Reset();
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 4 * 1024 * 1024;
+    {
+        // Off by default.
+        auto storage = MakePinnedStorage(config);
+        EXPECT_EQ(FakePins::pins, 0);
+    }
+    config.pin_staging = true;
+    {
+        std::vector<std::string> keys;
+        std::vector<int64_t> sizes;
+        std::unordered_map<std::string, std::string> batch_data;
+        auto storage = MakePinnedStorage(config);
+        EXPECT_EQ(FakePins::pins, 1);
+        EXPECT_EQ(FakePins::base, StagingBufferBase(*storage));
+        EXPECT_EQ(FakePins::size, 4u * 1024 * 1024);
+        // Without a client there is no local memcpy.
+        EXPECT_FALSE(storage->HasPinnedRestoreArena());
+
+        ASSERT_TRUE(FileStorageBatchOffload(*storage, keys, sizes, batch_data));
+        for (int pass = 0; pass < 3; ++pass) {
+            auto got = storage->BatchGet(keys, sizes);
+            ASSERT_TRUE(got);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                EXPECT_EQ(std::string(reinterpret_cast<char*>(got->pointers[i]),
+                                      sizes[i]),
+                          batch_data.at(keys[i]));
+            }
+            EXPECT_TRUE(storage->ReleaseBuffer(got->batch_id));
+        }
+        EXPECT_EQ(FakePins::pins, 1);
+        EXPECT_EQ(FakePins::unpins, 0);
+    }
+    EXPECT_EQ(FakePins::unpins, 1);
+}
+
+// A reader may still hold a batch when the FileStorage goes away. The memory
+// stays, and stays pinned, until the reader is done.
+TEST_F(FileStorageTest, PinStagingOutlivesStorageWhileAReaderHoldsABatch) {
+    FakePins::Reset();
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> batch_data;
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 4 * 1024 * 1024;
+    config.pin_staging = true;
+    config.staging_wait_ms = 100;
+    std::optional<FileStorage::LocalBatchResult> held;
+    {
+        auto storage = MakePinnedStorage(config);
+        ASSERT_TRUE(FileStorageBatchOffload(*storage, keys, sizes, batch_data));
+        auto got = storage->BatchGetLocal(keys, sizes);
+        ASSERT_TRUE(got);
+        held.emplace(std::move(*got));
+    }
+    EXPECT_EQ(FakePins::unpins, 0);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        EXPECT_EQ(
+            std::string(reinterpret_cast<char*>(held->pointers[i]), sizes[i]),
+            batch_data.at(keys[i]));
+    }
+    held.reset();
+    EXPECT_EQ(FakePins::unpins, 1);
+}
+
+TEST_F(FileStorageTest, PinStagingFailuresKeepTheMemoryUsable) {
+    FakePins::Reset();
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 4 * 1024 * 1024;
+    config.pin_staging = true;
+
+    // Refused at start: pageable, nothing to undo.
+    FakePins::allow_pin = false;
+    {
+        auto storage = MakePinnedStorage(config);
+        EXPECT_FALSE(storage->HasPinnedRestoreArena());
+        EXPECT_TRUE(FileStorageAllocateBatch(*storage, {"k"}, {4096}));
+    }
+    EXPECT_EQ(FakePins::unpins, 0);
+
+    // Refused at the end: a GPU may still map the memory, so it is leaked.
+    FakePins::allow_pin = true;
+    FakePins::allow_unpin = false;
+    {
+        auto storage = MakePinnedStorage(config);
+    }
+    ASSERT_EQ(FakePins::pins, 1);
+    auto* leaked = static_cast<volatile char*>(FakePins::base);
+    leaked[0] = 7;
+    EXPECT_EQ(leaked[0], 7);
+    std::free(FakePins::base);  // for LeakSanitizer
+}
+
+// Same-process restores use the pinned staging buffer itself, with io_uring
+// too, when the client can copy locally. Sessions never get space from it.
+TEST_F(FileStorageTest, PinStagingServesLocalRestoresWithLocalMemcpy) {
+    ScopedEnv local_memcpy("MC_STORE_MEMCPY", "1");
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                 .set_enable_offload(true)
+                                 .set_default_kv_lease_ttl(0)
+                                 .set_root_fs_dir("")
+                                 .build()));
+    const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client);
+    ASSERT_TRUE((*client)->CanUseLocalMemcpy((*client)->GetSegmentEndpoint()));
+
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 4 * 1024 * 1024;
+    for (const bool use_uring : {false, true}) {
+        SCOPED_TRACE(use_uring);
+        FakePins::Reset();
+        config.use_uring = use_uring;
+        config.pin_staging = false;
+        EXPECT_FALSE(MakePinnedStorage(config, *client, endpoint)
+                         ->HasPinnedRestoreArena());
+        config.pin_staging = true;
+        FakePins::allow_pin = false;
+        EXPECT_FALSE(MakePinnedStorage(config, *client, endpoint)
+                         ->HasPinnedRestoreArena());
+        FakePins::allow_pin = true;
+        auto storage = MakePinnedStorage(config, *client, endpoint);
+        EXPECT_TRUE(storage->HasPinnedRestoreArena());
+        EXPECT_FALSE(storage->AllocatePinnedStagingBuffer(4096));
+
+        std::vector<std::string> keys;
+        std::vector<int64_t> sizes;
+        std::unordered_map<std::string, std::string> batch_data;
+        ASSERT_TRUE(FileStorageBatchOffload(*storage, keys, sizes, batch_data));
+        auto got = storage->BatchGetLocal(keys, sizes);
+        ASSERT_TRUE(got);
+        const auto base = reinterpret_cast<uintptr_t>(FakePins::base);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            EXPECT_GE(got->pointers[i], base);
+            EXPECT_LE(got->pointers[i] + sizes[i], base + FakePins::size);
+            EXPECT_EQ(std::string(reinterpret_cast<char*>(got->pointers[i]),
+                                  sizes[i]),
+                      batch_data.at(keys[i]));
+        }
+        // Clear what this pass stored for the next one.
+        storage.reset();
+        fs::remove_all(data_path);
+        fs::create_directories(data_path);
+    }
+}
+
+#ifdef USE_URING
+// The GPU registration goes around the io_uring one: pinned before it,
+// unpinned after it is gone.
+TEST_F(FileStorageTest, PinStagingEnclosesTheUringRegistration) {
+    FakePins::Reset();
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 128 * 1024 * 1024;
+    config.use_uring = true;
+    config.pin_staging = true;
+    long locked_alive = 0;
+    {
+        auto storage = MakePinnedStorage(config);
+        locked_alive = PinnedKib();
+    }
+    if (locked_alive <= FakePins::locked_at_pin) {
+        GTEST_SKIP() << "io_uring did not pin the staging buffer here";
+    }
+    EXPECT_EQ(FakePins::unpins, 1);
+    EXPECT_LE(FakePins::locked_at_unpin, FakePins::locked_at_pin);
+}
+#endif
+
+class StagingWaitTest : public FileStorageTest {
+   protected:
+    static constexpr int64_t kObject = 600 * 1024;  // one fits, two do not
+
+    std::unique_ptr<FileStorage> Start(uint64_t wait_ms, int objects,
+                                       uint64_t ttl_ms = 60000) {
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path;
+        config.local_buffer_size = 1024 * 1024;
+        config.staging_wait_ms = wait_ms;
+        config.client_buffer_gc_ttl_ms = ttl_ms;
+        auto storage =
+            std::make_unique<FileStorage>(config, nullptr, "localhost:9003");
+        EXPECT_TRUE(InitStorageBackend(*storage));
+        for (int i = 0; i < objects; ++i) {
+            values.emplace_back(kObject, static_cast<char>('a' + i));
+            Store(*storage, Key(i), values.back());
+        }
+        return storage;
+    }
+    static std::string Key(int i) { return "wait_" + std::to_string(i); }
+    void ExpectValue(uint64_t pointer, int i) {
+        EXPECT_EQ(std::memcmp(reinterpret_cast<void*>(pointer),
+                              values[i].data(), kObject),
+                  0)
+            << i;
+    }
+
+    std::vector<std::string> values;
+};
+
+TEST_F(StagingWaitTest, OffByDefaultFailsAtOnce) {
+    auto storage = Start(0, 2);
+    auto held = storage->BatchGet({Key(0)}, {kObject});
+    ASSERT_TRUE(held);
+    auto other = storage->BatchGet({Key(1)}, {kObject});
+    ASSERT_FALSE(other);
+    EXPECT_EQ(other.error(), ErrorCode::BUFFER_OVERFLOW);
+}
+
+TEST_F(StagingWaitTest, ReleaseLetsTheWaitingReadGoOn) {
+    auto storage = Start(20000, 2);
+    auto held = storage->BatchGet({Key(0)}, {kObject});
+    ASSERT_TRUE(held);
+    auto other = std::async(std::launch::async, [&] {
+        return storage->BatchGet({Key(1)}, {kObject});
+    });
+    while (StagingWaiters(*storage) == 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ExpectValue(held->pointers[0], 0);
+    EXPECT_TRUE(storage->ReleaseBuffer(held->batch_id));
+    auto got = other.get();
+    ASSERT_TRUE(got) << got.error();
+    ExpectValue(got->pointers[0], 1);
+}
+
+TEST_F(StagingWaitTest, GivesUpAfterTheWait) {
+    auto storage = Start(200, 2);
+    auto held = storage->BatchGetLocal({Key(0)}, {kObject});
+    ASSERT_TRUE(held);
+    const auto start = std::chrono::steady_clock::now();
+    auto other = storage->BatchGetRanges({Key(1)}, {0}, {kObject}, {kObject});
+    ASSERT_FALSE(other);
+    EXPECT_EQ(other.error(), ErrorCode::BUFFER_OVERFLOW);
+    EXPECT_GE(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(200));
+    ExpectValue(held->pointers[0], 0);
+}
+
+// The wait counts against the reader's lease, so it ends well before that.
+TEST_F(StagingWaitTest, WaitIsCappedAtHalfTheLease) {
+    auto storage = Start(3600 * 1000, 2, /*ttl_ms=*/400);
+    auto held = storage->BatchGetLocal({Key(0)}, {kObject});
+    ASSERT_TRUE(held);
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_FALSE(storage->BatchGet({Key(1)}, {kObject}));
+    EXPECT_GE(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(200));
+}
+
+TEST_F(StagingWaitTest, ReadThatCanNeverFitDoesNotWait) {
+    auto storage = Start(20000, 2);
+    const auto start = std::chrono::steady_clock::now();
+    auto both = storage->BatchGet({Key(0), Key(1)}, {kObject, kObject});
+    ASSERT_FALSE(both);
+    EXPECT_EQ(both.error(), ErrorCode::BUFFER_OVERFLOW);
+    auto invalid = storage->BatchGet({Key(0)}, {-1});
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::seconds(10));
+}
+
+// A reader that died never releases; its lease runs out and the waiting read
+// collects it.
+TEST_F(StagingWaitTest, AbandonedLeaseIsCollectedWhileWaiting) {
+    auto storage = Start(20000, 2);
+    auto held = storage->BatchGet({Key(0)}, {kObject});
+    ASSERT_TRUE(held);
+    auto other = std::async(std::launch::async, [&] {
+        return storage->BatchGet({Key(1)}, {kObject});
+    });
+    while (StagingWaiters(*storage) == 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(ExpireClientBufferBatch(*storage, held->batch_id));
+    auto got = other.get();
+    ASSERT_TRUE(got) << got.error();
+    ExpectValue(got->pointers[0], 1);
+}
+
+// More readers than staging, remote and local, whole and ranged: every read
+// succeeds with the right bytes.
+TEST_F(StagingWaitTest, CrowdedReadersAllSucceed) {
+    constexpr int kObjects = 4;
+    // At most half the hardware threads may wait.
+    const int readers =
+        std::clamp<int>(std::thread::hardware_concurrency() / 2, 2, 8);
+    auto storage = Start(30000, kObjects);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < readers; ++t) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < 25; ++i) {
+                const int key = (t + i) % kObjects;
+                if (t % 3 == 0) {
+                    auto got = storage->BatchGetLocal({Key(key)}, {kObject});
+                    if (got)
+                        ExpectValue(got->pointers[0], key);
+                    else
+                        ++failures;
+                    continue;
+                }
+                auto got = t % 3 == 1
+                               ? storage->BatchGet({Key(key)}, {kObject})
+                               : storage->BatchGetRanges({Key(key)}, {0},
+                                                         {kObject}, {kObject});
+                if (!got) {
+                    ++failures;
+                    continue;
+                }
+                ExpectValue(got->pointers[0], key);
+                EXPECT_TRUE(storage->ReleaseBuffer(got->batch_id));
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    EXPECT_EQ(failures, 0);
+    EXPECT_EQ(StagingWaiters(*storage), 0u);
+    EXPECT_EQ(ClientBufferBatchCount(*storage), 0u);
 }
 
 TEST_F(FileStorageTest, AllocateBatchAvoidsDirectIoPaddingForPosixReads) {

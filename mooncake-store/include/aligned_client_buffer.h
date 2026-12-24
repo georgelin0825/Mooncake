@@ -1,8 +1,14 @@
 #pragma once
 
+#include <memory>
+#include <string>
+#include <utility>
+
 #include "client_buffer.h"
 
 namespace mooncake {
+
+class RegisteredPinnedRegion;
 
 /**
  * AlignedClientBufferAllocator extends ClientBufferAllocator to provide
@@ -50,6 +56,15 @@ class AlignedClientBufferAllocator : public ClientBufferAllocator {
         const std::string& protocol);
 
     /**
+     * Ties the buffer's registration with the GPU runtime to the buffer: the
+     * destructor ends it before it frees the memory. If the runtime refuses,
+     * the memory is leaked, as it may still be mapped into a GPU.
+     */
+    void set_pinned_region(std::shared_ptr<RegisteredPinnedRegion> region) {
+        pinned_region_ = std::move(region);
+    }
+
+    /**
      * Destructor - properly frees the aligned memory
      */
     ~AlignedClientBufferAllocator();
@@ -64,6 +79,7 @@ class AlignedClientBufferAllocator : public ClientBufferAllocator {
     bool owns_memory_;
     size_t allocated_size_;  // Store the actual allocated size for cleanup
     std::string protocol_;
+    std::shared_ptr<RegisteredPinnedRegion> pinned_region_;
 };
 
 }  // namespace mooncake

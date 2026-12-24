@@ -328,6 +328,18 @@ struct FileStorageConfig {
     // a multi-GiB base-page buffer.
     bool staging_use_hugepage = false;
 
+    // Register the buffer above with the GPU runtime once, at start, so that
+    // copies between it and device memory run as DMA. Counts against
+    // MC_STORE_PIN_MEMORY_MAX_BYTES; the buffer stays pageable, with a
+    // warning, if it cannot be registered.
+    bool pin_staging = false;
+
+    // How long a read of offloaded objects waits for space in the buffer above
+    // before it fails with BUFFER_OVERFLOW; 0 fails it at once. Capped at half
+    // of client_buffer_gc_ttl_ms, because the wait counts against the reader's
+    // lease.
+    uint64_t staging_wait_ms = 0;
+
     int64_t pinned_restore_arena_size = 0;
 
     // Limits for scanning and iteration operations

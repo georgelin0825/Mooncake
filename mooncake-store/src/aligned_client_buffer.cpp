@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "common/client_buffer_allocation.h"
+#include "registered_pinned_memory.h"
 
 #if defined(USE_SUNRISE)
 #include "sunrise_allocator.h"
@@ -152,6 +153,13 @@ AlignedClientBufferAllocator::AlignedClientBufferAllocator(
 }
 
 AlignedClientBufferAllocator::~AlignedClientBufferAllocator() {
+    if (pinned_region_ && !pinned_region_->release()) {
+        LOG(ERROR) << "AlignedClientBufferAllocator: leaking "
+                   << allocated_size_ << " bytes at " << buffer_
+                   << " because their host registration could not be undone";
+        buffer_ = nullptr;
+        return;
+    }
     // Free the aligned memory we allocated
     // The parent class destructor will not free it because is_external_memory_
     // is set to true

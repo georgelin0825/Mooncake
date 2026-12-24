@@ -16,10 +16,13 @@
 #include "client_buffer.h"
 #include "storage_backend.h"
 #include "pinned_buffer_pool.h"
+#include "staging_wait_queue.h"
 
 namespace mooncake {
 
 struct SsdMetric;
+class AlignedClientBufferAllocator;
+class RegisteredPinnedRegion;
 
 class FileStorage {
    public:
@@ -129,13 +132,19 @@ class FileStorage {
         const std::vector<int64_t>& lengths,
         const std::vector<int64_t>& object_sizes);
 
+    // Whether BatchGetLocal(Ranges) can stage a same-process restore in
+    // accelerator-pinned memory: the dedicated arena, or the staging buffer
+    // itself (MOONCAKE_OFFLOAD_PIN_STAGING).
     [[nodiscard]] bool HasPinnedRestoreArena() const {
-        return pinned_restore_arena_allocator_ != nullptr;
+        return pinned_restore_arena_allocator_ != nullptr ||
+               pinned_staging_restore_;
     }
 
     // Allocate request-scoped staging from the fixed-capacity accelerator-
     // pinned restore arena. The returned handle releases its sub-allocation
     // back to the arena; FileStorage retains ownership of the backing memory.
+    // Never taken from the staging buffer, pinned or not: a session keeps its
+    // staging for as long as it likes, and SSD reads need that space back.
     [[nodiscard]] std::optional<BufferHandle> AllocatePinnedStagingBuffer(
         size_t size) {
         if (!pinned_restore_arena_allocator_) return std::nullopt;
@@ -205,12 +214,16 @@ class FileStorage {
 
    private:
     friend class FileStorageTest;
-#ifdef USE_URING
-    // Inject the capability probe without changing process-global state.
+    // Registers the staging buffer with the GPU runtime; nullptr if it cannot.
+    using StagingPinner =
+        std::shared_ptr<RegisteredPinnedRegion> (*)(void* base, size_t size);
+    // Inject the capability probe (used only with USE_URING) and the pinner
+    // without changing process-global state.
     FileStorage(const FileStorageConfig& config, std::shared_ptr<Client> client,
                 const std::string& local_rpc_addr, SsdMetric* ssd_metric,
-                bool (*uring_supported)());
-#endif
+                bool (*uring_supported)(), StagingPinner pin_staging = nullptr);
+    void PinStagingBuffer(AlignedClientBufferAllocator& staging,
+                          StagingPinner pin_staging);
     friend class FileStorageShutdownTestPeer;
     std::mutex shutdown_mutex_;
     bool staging_registered_ = false;
@@ -375,6 +388,15 @@ class FileStorage {
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
         ClientBufferAllocator& allocator);
 
+    // AllocateBatch from the staging buffer for a read, waiting up to
+    // staging_wait_ for the space.
+    tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode>
+    AllocateReadStaging(const std::vector<std::string>& keys,
+                        const std::vector<int64_t>& sizes);
+
+    // Bytes AllocateBatch takes for an object of data_size bytes.
+    size_t StagingBytes(size_t data_size) const;
+
     tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> LoadBatch(
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
         bool prefer_pinned);
@@ -446,6 +468,13 @@ class FileStorage {
     // Whether client_buffer_allocator_'s buffer is the io_uring fixed buffer,
     // which the destructor must unregister before the buffer is freed.
     bool uring_buffer_registered_ = false;
+    // Same-process restores may stage in client_buffer_allocator_ as pinned
+    // memory.
+    bool pinned_staging_restore_ = false;
+    // Set if reads wait for staging. Shared with each AllocatedBatch, which
+    // reports its release and may outlive this object.
+    std::chrono::milliseconds staging_wait_{0};
+    std::shared_ptr<StagingWaitQueue> staging_wait_queue_;
     // A singleflight burst gives every waiter of one batch its own batch id at
     // the same instant, and all of them then register and release that id
     // here. Striping the table by id keeps the resulting convoy off a single

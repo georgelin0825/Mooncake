@@ -48,6 +48,8 @@ struct FileStorageEnvironment {
     ScopedEnvVar storage_path{"MOONCAKE_OFFLOAD_FILE_STORAGE_PATH"};
     ScopedEnvVar local_buffer_size{"MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES"};
     ScopedEnvVar staging_use_hugepage{"MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE"};
+    ScopedEnvVar pin_staging{"MOONCAKE_OFFLOAD_PIN_STAGING"};
+    ScopedEnvVar staging_wait_ms{"MOONCAKE_OFFLOAD_STAGING_WAIT_MS"};
     ScopedEnvVar pinned_restore_arena_size{
         "MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES"};
     ScopedEnvVar scanmeta_iterator_keys_limit{
@@ -81,6 +83,8 @@ void ExpectDefaultFileStorageConfig(const FileStorageConfig& config) {
     EXPECT_EQ(config.storage_filepath, "/data/file_storage");
     EXPECT_EQ(config.local_buffer_size, 1280 * 1024 * 1024);
     EXPECT_FALSE(config.staging_use_hugepage);
+    EXPECT_FALSE(config.pin_staging);
+    EXPECT_EQ(config.staging_wait_ms, 0u);
     EXPECT_EQ(config.pinned_restore_arena_size, 0);
     EXPECT_EQ(config.scanmeta_iterator_keys_limit, 20000);
     EXPECT_EQ(config.total_keys_limit, 10'000'000);
@@ -182,10 +186,32 @@ TEST_F(FileStorageConfigTest, InvalidStagingUseHugepageIsIgnoredWithWarning) {
         << logs;
 }
 
+TEST_F(FileStorageConfigTest, ReadsPinStaging) {
+    for (const char* value : {"1", "true", "TRUE", "yes", "on"}) {
+        env.pin_staging.Set(value);
+        EXPECT_TRUE(FileStorageConfig::FromEnvironment().pin_staging) << value;
+    }
+    for (const char* value : {"0", "false", "no", "off"}) {
+        env.pin_staging.Set(value);
+        EXPECT_FALSE(FileStorageConfig::FromEnvironment().pin_staging) << value;
+    }
+    env.pin_staging.Set("maybe");
+    ::testing::internal::CaptureStderr();
+    const auto config = FileStorageConfig::FromEnvironment();
+    const std::string logs = ::testing::internal::GetCapturedStderr();
+    EXPECT_FALSE(config.pin_staging);
+    EXPECT_FALSE(config.staging_use_hugepage);
+    EXPECT_NE(
+        logs.find("Ignoring invalid MOONCAKE_OFFLOAD_PIN_STAGING='maybe'"),
+        std::string::npos)
+        << logs;
+}
+
 TEST_F(FileStorageConfigTest, ReadsValidValues) {
     env.storage_backend_descriptor.Set("distributed_storage_backend");
     env.storage_path.Set("/tmp/storage");
     env.local_buffer_size.Set("2147483648");
+    env.staging_wait_ms.Set("1500");
     env.pinned_restore_arena_size.Set("67108864");
     env.scanmeta_iterator_keys_limit.Set("12345");
     env.total_keys_limit.Set("5000000");
@@ -203,6 +229,7 @@ TEST_F(FileStorageConfigTest, ReadsValidValues) {
     EXPECT_FALSE(config.enable_dfs);
     EXPECT_EQ(config.storage_filepath, "/tmp/storage");
     EXPECT_EQ(config.local_buffer_size, 2147483648);
+    EXPECT_EQ(config.staging_wait_ms, 1500u);
     EXPECT_EQ(config.pinned_restore_arena_size, 64 * 1024 * 1024);
     EXPECT_EQ(config.scanmeta_iterator_keys_limit, 12345);
     EXPECT_EQ(config.total_keys_limit, 5000000);
@@ -276,6 +303,7 @@ TEST_F(FileStorageConfigTest, PreservesInvalidPreferredAliasBehavior) {
 
 TEST_F(FileStorageConfigTest, InvalidValuesUseDefaultsAndPreserveDiagnostics) {
     env.local_buffer_size.Set("invalid");
+    env.staging_wait_ms.Set("-1");
     env.pinned_restore_arena_size.Set("invalid");
     env.scanmeta_iterator_keys_limit.Set("invalid");
     env.total_keys_limit.Set("invalid");
@@ -295,6 +323,7 @@ TEST_F(FileStorageConfigTest, InvalidValuesUseDefaultsAndPreserveDiagnostics) {
     ExpectDefaultFileStorageConfig(config);
     for (const char* name : {
              "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+             "MOONCAKE_OFFLOAD_STAGING_WAIT_MS",
              "MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES",
              "MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT",
              "MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT",

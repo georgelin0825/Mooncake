@@ -882,6 +882,66 @@ TEST_F(RealClientTest, LocalDiskBatchLargerThanOwnerStagingIsReadInChunks) {
     EXPECT_EQ(reader->tearDownAll(), 0);
 }
 
+// With MOONCAKE_OFFLOAD_STAGING_WAIT_MS a read that finds the owner's staging
+// taken waits for it on the owner, and the holder's release, an RPC to the same
+// owner, still gets through.
+TEST_F(RealClientTest, LocalDiskReadWaitsForOwnerStaging) {
+    ScopedEnvVar heartbeat("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1");
+    ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "bucket_storage_backend");
+    ScopedEnvVar bucket_keys("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "1");
+    ScopedEnvVar staging("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES", "1048576");
+    ScopedEnvVar lease("MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS", "40000");
+    ScopedEnvVar wait("MOONCAKE_OFFLOAD_STAGING_WAIT_MS", "15000");
+    char path[] = "/tmp/mooncake_ssd_staging_wait_XXXXXX";
+    ASSERT_NE(mkdtemp(path), nullptr);
+    ssd_path_ = path;
+    constexpr int kLeaseMs = 1000;
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_enable_offload(true)
+                                  .set_default_kv_lease_ttl(kLeaseMs)
+                                  .build()));
+    master_address_ = master_.master_address();
+    const std::string owner = "localhost:17834";
+    ASSERT_EQ(py_client_->setup_real(
+                  owner, "P2PHANDSHAKE", 64 * 1024 * 1024, 16 * 1024 * 1024,
+                  "tcp", "", master_address_, nullptr, "", true, ssd_path_),
+              0);
+    auto reader = RealClient::create();
+    ASSERT_EQ(reader->setup_real("localhost:17835", "P2PHANDSHAKE", 0,
+                                 16 * 1024 * 1024, "tcp", "", master_address_),
+              0);
+
+    constexpr int64_t kObjectSize = 600 * 1024;  // one fits, two do not
+    const std::vector<std::string> keys = {"staged_first", "staged_second"};
+    const std::vector<std::string> values = {MakeValue(1, kObjectSize),
+                                             MakeValue(2, kObjectSize)};
+    ASSERT_TRUE(PutDiskOnly(*py_client_, owner, keys, values, kLeaseMs));
+
+    const std::string owner_rpc = py_client_->local_rpc_addr;
+    auto held = reader->client_requester_->batch_get_offload_object(
+        owner_rpc, {TenantId("default").MakeScopedKey(keys[0])}, {kObjectSize});
+    ASSERT_TRUE(held);
+
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    constexpr auto kHold = std::chrono::milliseconds(500);
+    std::thread holder([&] {
+        std::this_thread::sleep_for(kHold);
+        reader->client_requester_->release_offload_buffer(owner_rpc,
+                                                          held->batch_id);
+    });
+    const auto got = reader->get_buffer(keys[1]);
+    const auto elapsed = Clock::now() - start;
+    holder.join();
+    ASSERT_NE(got, nullptr);
+    EXPECT_EQ(std::string(static_cast<const char*>(got->ptr()), got->size()),
+              values[1]);
+    EXPECT_GE(elapsed, kHold);
+    EXPECT_LT(elapsed, std::chrono::seconds(10));
+    EXPECT_EQ(reader->tearDownAll(), 0);
+}
+
 // A chunk the owner cannot stage, through every batch path with a real
 // owner: the chunk before it keeps its data, the chunk after it is not sent,
 // and batch_get_buffer heals the failed and unsent keys by rereading them one

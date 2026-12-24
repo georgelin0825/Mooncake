@@ -227,6 +227,8 @@ Caveats:
 | `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR` | `bucket_storage_backend` | Storage backend type: `bucket_storage_backend`, `file_per_key_storage_backend`, `offset_allocator_storage_backend`, `nvme_kv_storage_backend` (see [NVMe KV Local-Disk Backend](./nvme-kv.md)), or `distributed_storage_backend` (see [Object Storage Offload](../object-storage-offload.md)) |
 | `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` | `1342177280` (1.25 GB) | Client-side staging buffer size |
 | `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` | unset (off) | Set `1` to allocate the staging buffer from HugeTLB pages. Requires `MC_STORE_USE_HUGEPAGE`; the page size is `MC_STORE_HUGEPAGE_SIZE`. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`). See below |
+| `MOONCAKE_OFFLOAD_PIN_STAGING` | unset (off) | Set `1` to register the staging buffer with the GPU runtime once, at startup, so that copies between it and GPU memory run as DMA. Same values as the switch above. See below |
+| `MOONCAKE_OFFLOAD_STAGING_WAIT_MS` | `0` (off) | How long a read waits for space in the staging buffer before it fails with `BUFFER_OVERFLOW`. Capped at half of `MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS`. See {ref}`Waiting for staging space <ssd-offload-staging-wait>` |
 | `MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES` | `0` | Size of the additional preallocated pinned-host arena for same-process SSD-to-GPU restores and DFS ranged-session reads into device memory. See the constraints below |
 | `MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT` | `20000` | Max keys processed per iteration when scanning existing SSD metadata on startup |
 | `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` | `2199023255552` (2 TB) | Maximum disk usage |
@@ -256,6 +258,27 @@ The staging buffer is registered with the NIC so that remote readers can fetch S
 - With the mmap arena enabled (`MC_MMAP_ARENA_POOL_SIZE`), the staging buffer is taken from the arena's HugeTLB pool when it fits, and is then released only when the process exits; otherwise it is mapped directly.
 - If the pages are not available, client setup fails with an error naming the page size and count; the staging buffer does not fall back to base pages.
 - Without `MC_STORE_USE_HUGEPAGE`, or with a protocol that allocates the staging buffer itself (`ascend`, `ubshmem`, `sunrise_link`), the switch is ignored with a warning. `MC_STORE_USE_HUGEPAGE` alone does not change the staging buffer.
+
+With `MOONCAKE_OFFLOAD_PIN_STAGING=1` the staging buffer itself is pinned host memory:
+
+- It is registered once, when the client starts, and stays registered until the client has shut down and the last reader has given its data back. Reads and writes never register memory.
+- It counts against `MC_STORE_PIN_MEMORY_MAX_BYTES`, together with the global segments. If the quota has no room for it, the build has no CUDA or HIP runtime, or the runtime refuses, startup logs a warning and the buffer stays pageable; everything else works as before.
+- With `MC_STORE_MEMCPY=1`, a restore into GPU memory from an SSD replica of the same process copies straight from the staging buffer, as with the pinned restore arena above but without a second buffer, and with io_uring too. Remote readers fetch from the same buffer as before.
+- Get Sessions do not take their staging from it. They still need `MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES` for pinned staging, because a session may keep its staging for long and SSD reads need the space back.
+- Protocols that allocate the staging buffer themselves (`ascend`, `ubshmem`, `sunrise_link`) ignore the switch with a warning.
+
+(ssd-offload-staging-wait)=
+### Waiting for staging space
+
+By default a read that finds the owner's staging buffer full fails at once with `BUFFER_OVERFLOW`, although another reader may be about to give space back. With `MOONCAKE_OFFLOAD_STAGING_WAIT_MS` set on the owner, the read waits up to that long:
+
+- Waiting reads are served in order of arrival. A large read is not overtaken by small ones that arrive later.
+- A waiting read holds no staging, so waiting reads cannot block each other. Space comes back when a reader releases its data or its lease runs out.
+- A read that is larger than the whole staging buffer still fails at once; use read chunking (below) for that. Promotion and prefetch from SSD do not wait.
+- The reader's lease (`MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS`) starts before the wait, so the wait leaves less time for the transfer. That is why it is capped at half the lease.
+- At most half as many reads as the host has hardware threads wait at once; others fail as without the wait.
+
+Waiting smooths short peaks. If reads wait often, make the staging buffer larger, or the chunks or their concurrency smaller.
 
 ### Read chunking
 

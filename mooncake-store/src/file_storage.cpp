@@ -25,6 +25,7 @@
 #include "common/client_buffer_allocation.h"
 #include "config/hugepage_config.h"
 #include "device/accelerator_registry.h"
+#include "registered_pinned_memory.h"
 #ifdef USE_URING
 #include "file_interface.h"
 #endif
@@ -196,16 +197,21 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                          std::shared_ptr<Client> client,
                          const std::string& local_rpc_addr,
                          SsdMetric* ssd_metric)
-#ifdef USE_URING
     : FileStorage(config, std::move(client), local_rpc_addr, ssd_metric,
-                  UringFile::is_supported) {
+#ifdef USE_URING
+                  UringFile::is_supported
+#else
+                  nullptr
+#endif
+      ) {
 }
 
 FileStorage::FileStorage(const FileStorageConfig& config,
                          std::shared_ptr<Client> client,
                          const std::string& local_rpc_addr,
-                         SsdMetric* ssd_metric, bool (*uring_supported)())
-#endif
+                         SsdMetric* ssd_metric,
+                         [[maybe_unused]] bool (*uring_supported)(),
+                         StagingPinner pin_staging)
     : config_(config),
       client_(client),
       ssd_metric_(ssd_metric),
@@ -224,6 +230,28 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         config_.use_uring = false;
     }
 #endif
+
+    // Before the io_uring registration below, so that the buffer is unpinned
+    // after that one is undone.
+    if (config_.pin_staging && client_buffer_allocator_) {
+        PinStagingBuffer(static_cast<AlignedClientBufferAllocator&>(
+                             *client_buffer_allocator_),
+                         pin_staging);
+    }
+
+    if (config_.staging_wait_ms > 0) {
+        const uint64_t wait_ms = std::min(config_.staging_wait_ms,
+                                          config_.client_buffer_gc_ttl_ms / 2);
+        LOG_IF(WARNING, wait_ms != config_.staging_wait_ms)
+            << "MOONCAKE_OFFLOAD_STAGING_WAIT_MS=" << config_.staging_wait_ms
+            << " is capped at " << wait_ms
+            << ", half of MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS";
+        staging_wait_ = std::chrono::milliseconds(wait_ms);
+        // Remote reads run on a pool of hardware_concurrency() threads that
+        // other RPCs share.
+        staging_wait_queue_ = std::make_shared<StagingWaitQueue>(
+            std::max<size_t>(1, std::thread::hardware_concurrency() / 2));
+    }
 
     if (config.pinned_restore_arena_size > 0) {
         if (config_.use_uring) {
@@ -297,6 +325,40 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         }
     }
 #endif
+}
+
+void FileStorage::PinStagingBuffer(AlignedClientBufferAllocator& staging,
+                                   StagingPinner pin_staging) {
+    const std::string protocol = client_ ? client_->GetProtocol() : "";
+    if (AlignedClientBufferAllocator::uses_protocol_allocator(protocol)) {
+        LOG(WARNING) << "Ignoring MOONCAKE_OFFLOAD_PIN_STAGING: protocol "
+                     << protocol << " allocates the staging buffer itself";
+        return;
+    }
+    if (!pin_staging) {
+        pin_staging = [](void* base, size_t size) {
+            return RegisteredPinnedMemoryManager::instance().try_pin(
+                base, size, "SSD offload staging buffer");
+        };
+    }
+    auto region = pin_staging(staging.getBase(), staging.size());
+    if (!region) {
+        LOG(WARNING)
+            << "MOONCAKE_OFFLOAD_PIN_STAGING is set but the " << staging.size()
+            << "-byte SSD offload staging buffer stays pageable: the "
+               "build has no GPU runtime, MC_STORE_PIN_MEMORY_MAX_BYTES "
+               "leaves no room for it, or the runtime refused";
+        return;
+    }
+    staging.set_pinned_region(std::move(region));
+    pinned_staging_restore_ =
+        client_ && client_->CanUseLocalMemcpy(client_->GetSegmentEndpoint());
+    LOG(INFO) << "SSD offload staging buffer is pinned, size=" << staging.size()
+              << ", same-process restores "
+              << (pinned_staging_restore_
+                      ? "copy from it directly"
+                      : "still go through the transfer engine (local memcpy "
+                        "unavailable)");
 }
 
 FileStorage::~FileStorage() {
@@ -491,13 +553,14 @@ tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
 FileStorage::LoadBatch(const std::vector<std::string>& keys,
                        const std::vector<int64_t>& sizes, bool prefer_pinned) {
     const bool use_pinned = prefer_pinned && pinned_restore_arena_allocator_;
-    auto& allocator = use_pinned ? *pinned_restore_arena_allocator_
-                                 : *client_buffer_allocator_;
-    auto allocate_res = AllocateBatch(keys, sizes, allocator);
+    auto allocate_res =
+        use_pinned
+            ? AllocateBatch(keys, sizes, *pinned_restore_arena_allocator_)
+            : AllocateReadStaging(keys, sizes);
     if (!allocate_res && use_pinned &&
         allocate_res.error() == ErrorCode::BUFFER_OVERFLOW) {
         VLOG(1) << "Pinned SSD restore arena exhausted; using default arena";
-        allocate_res = AllocateBatch(keys, sizes, *client_buffer_allocator_);
+        allocate_res = AllocateReadStaging(keys, sizes);
     }
     if (!allocate_res) {
         LOG(ERROR) << "Failed to allocate batch objects";
@@ -545,13 +608,14 @@ FileStorage::LoadRanges(const std::vector<std::string>& keys,
     }
 
     const bool use_pinned = prefer_pinned && pinned_restore_arena_allocator_;
-    auto& allocator = use_pinned ? *pinned_restore_arena_allocator_
-                                 : *client_buffer_allocator_;
-    auto allocate_res = AllocateBatch(keys, lengths, allocator);
+    auto allocate_res =
+        use_pinned
+            ? AllocateBatch(keys, lengths, *pinned_restore_arena_allocator_)
+            : AllocateReadStaging(keys, lengths);
     if (!allocate_res && use_pinned &&
         allocate_res.error() == ErrorCode::BUFFER_OVERFLOW) {
         VLOG(1) << "Pinned SSD restore arena exhausted; using default arena";
-        allocate_res = AllocateBatch(keys, lengths, *client_buffer_allocator_);
+        allocate_res = AllocateReadStaging(keys, lengths);
     }
     if (!allocate_res) {
         LOG(ERROR) << "Failed to allocate ranged batch objects";
@@ -673,7 +737,10 @@ tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
 FileStorage::LoadBatchShared(const std::vector<std::string>& keys,
                              const std::vector<int64_t>& sizes,
                              bool prefer_pinned, std::string flight_key) {
-    // Pinned and ordinary staging are separate source-buffer contracts.
+    // The pinned arena and ordinary staging are separate source-buffer
+    // contracts. Without an arena both kinds of read use the staging buffer
+    // and can share it.
+    prefer_pinned = prefer_pinned && pinned_restore_arena_allocator_;
     flight_key.push_back(prefer_pinned ? '\1' : '\0');
     auto flight = inflight_cold_reads_.Acquire(flight_key);
     if (!flight.IsLeader()) {
@@ -2313,6 +2380,55 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
     return {};
 }
 
+size_t FileStorage::StagingBytes(size_t data_size) const {
+    static constexpr size_t kAlignment =
+        AlignedClientBufferAllocator::kDirectIOAlignment;
+    if (!config_.use_uring) return std::max<size_t>(data_size, 1);
+    // O_DIRECT reads need room to align the pointer and to round an unaligned
+    // file range out to full pages.
+    return align_up(data_size, kAlignment) + 2 * kAlignment;
+}
+
+tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
+FileStorage::AllocateReadStaging(const std::vector<std::string>& keys,
+                                 const std::vector<int64_t>& sizes) {
+    if (!staging_wait_queue_)
+        return AllocateBatch(keys, sizes, *client_buffer_allocator_);
+
+    // Waiting cannot help a batch that is larger than the whole buffer.
+    size_t needed = 0;
+    for (const int64_t size : sizes) {
+        if (size < 0 || size > config_.local_buffer_size)
+            return AllocateBatch(keys, sizes, *client_buffer_allocator_);
+        needed += StagingBytes(static_cast<size_t>(size));
+        if (needed > client_buffer_allocator_->size())
+            return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    // The queue may give up without an attempt.
+    tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> batch =
+        tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
+    const bool acquired = staging_wait_queue_->Acquire(
+        [&] {
+            batch = AllocateBatch(keys, sizes, *client_buffer_allocator_);
+            return batch || batch.error() != ErrorCode::BUFFER_OVERFLOW;
+        },
+        start + staging_wait_);
+    const auto waited_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count();
+    if (!acquired) {
+        LOG(WARNING) << "No SSD offload staging space for " << needed
+                     << " bytes after " << waited_ms << " ms";
+    } else if (waited_ms > 0) {
+        VLOG(1) << "Waited " << waited_ms << " ms for " << needed
+                << " bytes of SSD offload staging";
+    }
+    return batch;
+}
+
 tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
 FileStorage::AllocateBatch(const std::vector<std::string>& keys,
                            const std::vector<int64_t>& sizes,
@@ -2336,13 +2452,7 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
         }
 
         size_t data_size = static_cast<size_t>(sizes[i]);
-        size_t alloc_size = std::max<size_t>(data_size, 1);
-        if (config_.use_uring) {
-            // O_DIRECT reads need room to align the pointer and to round an
-            // unaligned file range out to full pages.
-            alloc_size = align_up(data_size, kDirectIOAlignment) +
-                         2 * kDirectIOAlignment;
-        }
+        const size_t alloc_size = StagingBytes(data_size);
 
         auto alloc_result = allocator.allocate(alloc_size);
         if (!alloc_result && !gc_triggered &&
@@ -2384,6 +2494,16 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
         result->handles.emplace_back(std::move(alloc_result.value()));
     }
     result->total_size = total_size;
+    if (staging_wait_queue_ && &allocator == client_buffer_allocator_.get()) {
+        // Only a completed batch reports its release: a failed attempt gives
+        // back what it took itself, which must not wake the waiter it was.
+        return std::shared_ptr<AllocatedBatch>(
+            new AllocatedBatch(std::move(*result)),
+            [queue = staging_wait_queue_](AllocatedBatch* batch) {
+                delete batch;
+                queue->NotifyReleased();
+            });
+    }
     return result;
 }
 

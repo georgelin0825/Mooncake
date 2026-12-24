@@ -141,6 +141,7 @@ add_store_test(offload_read_scheduler_test offload_read_scheduler_test.cpp)
 add_store_test(offload_read_chunk_config_test
                offload_read_chunk_config_test.cpp)
 add_store_test(read_singleflight_test read_singleflight_test.cpp)
+add_store_test(staging_wait_queue_test staging_wait_queue_test.cpp)
 add_store_test(real_client_heartbeat_test real_client_heartbeat_test.cpp)
 add_store_test(real_client_heartbeat_progress_test
                real_client_heartbeat_progress_test.cpp)
