@@ -27,10 +27,11 @@ namespace mooncake {
 namespace transfer_trace {
 class State;
 struct MemcpyPhases;
-}
+}  // namespace transfer_trace
 
 namespace store {
 class DeviceRelay;
+struct DeviceRelayTransfer;
 enum class DeviceRelayRoute;
 enum class DeviceRelayRefusal;
 }  // namespace store
@@ -898,6 +899,14 @@ class TransferSubmitter {
         TransferRequest::OpCode op_code, TransferIntent intent,
         const std::vector<store::DeviceRelayRoute>* routes = nullptr,
         bool source_ready = false);
+    // Hands transfers the relay takes to it, as one operation. Nullopt when
+    // the relay stopped meanwhile and the transfer engine may carry them.
+    // `endpoint` names the peer in the log of a refusal.
+    std::optional<TransferFuture> submitRelayTransfers(
+        const std::string& endpoint,
+        std::vector<store::DeviceRelayTransfer> transfers,
+        TransferRequest::OpCode op_code, TransferIntent intent,
+        bool source_ready);
     // submit_batch(), with the relay's route of every replica when a caller
     // that cut a batch computed them already.
     std::optional<TransferFuture> submitBatch(

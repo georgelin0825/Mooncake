@@ -2479,6 +2479,15 @@ std::optional<TransferFuture> TransferSubmitter::submitDeviceRelay(
         }
     }
 
+    return submitRelayTransfers(parts.front().handle->transport_endpoint_,
+                                std::move(transfers), op_code, intent,
+                                source_ready);
+}
+
+std::optional<TransferFuture> TransferSubmitter::submitRelayTransfers(
+    const std::string& endpoint,
+    std::vector<store::DeviceRelayTransfer> transfers,
+    TransferRequest::OpCode op_code, TransferIntent intent, bool source_ready) {
     transfer_trace::SetPath("DEVICE_RELAY");
     const auto trace = transfer_trace::current;
     auto fallback = [this, transfers, op_code, intent, trace]() -> ErrorCode {
@@ -2512,7 +2521,7 @@ std::optional<TransferFuture> TransferSubmitter::submitDeviceRelay(
         if (trace) trace->Unbind();
         if (device_relay_->strict())
             return refusedTransfer(store::DeviceRelayRefusal::kRelayStopped,
-                                   parts.front().handle->transport_endpoint_);
+                                   endpoint);
         return std::nullopt;
     }
     return TransferFuture(std::move(state));
