@@ -69,6 +69,9 @@ struct RelayCopyTrace {
     bool batch = false;
     bool ok = false;
     bool skip_producer_event = false;
+    // NoCU enqueue attempts, including a refused submission. A successful
+    // enqueue accepts the request. Completion is established by Drain.
+    size_t nocu_attempted_pieces = 0;
     bool owner_ready_effective = false;
     bool bytes_overflow = false;
     size_t pieces = 0;
@@ -91,6 +94,23 @@ struct RelayCopyTrace {
 
 // Internal to the HIP relay. Runtime supplies HIP calls and the retry wait so
 // CPU tests can exercise ordering and unresolved completion without a device.
+// MC_RELAY_D2D_NOCU: unset, empty or "0" is off. Otherwise, with batching
+// off, a relay piece whose source and destination are both device memory is
+// submitted with hipMemcpyDeviceToDeviceNoCU. Every
+// other piece, and every piece while batching, keeps hipMemcpyDefault.
+inline bool RelayUseD2DNoCU(const char* env) {
+    return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
+// What the runtime reports for one relay pointer. Unknown covers a failed
+// query and memory that is neither plain host nor plain device memory.
+enum class RelayPointerKind { kUnknown, kHost, kDevice };
+
+// The NoCU kind applies only when both ends are known device memory.
+inline bool RelayPieceUsesNoCU(RelayPointerKind dst, RelayPointerKind src) {
+    return dst == RelayPointerKind::kDevice && src == RelayPointerKind::kDevice;
+}
+
 template <class Runtime>
 class HipRelayBatchCopier {
    public:
@@ -130,6 +150,15 @@ class HipRelayBatchCopier {
         return CopyImpl(device, pieces, true);
     }
 
+    // Only staged requester READ after the owner has completed production of
+    // its source slot. The caller holds an exclusively writable destination
+    // whose previous accesses completed, through this copy's completion.
+    template <class Piece>
+    bool CopyOutToReadyDestination(int32_t device,
+                                   const std::vector<Piece>& pieces) {
+        return CopyImpl(device, pieces, true);
+    }
+
     // Only staged owner one-hop requests establish both sides ready.
     // Direct caller buffers retain the existing producer ordering.
     template <class Piece>
@@ -150,7 +179,9 @@ class HipRelayBatchCopier {
         uint64_t sample_key = 0;
         bool sampled = false;
         if (period != 0 && context.requester != nullptr &&
-            RelayTraceOwnerPath(context.path)) {
+            (RelayTraceOwnerPath(context.path) ||
+             (context.path != nullptr &&
+              std::strcmp(context.path, "requester-slot") == 0))) {
             sample_key =
                 RelayTraceSampleKey(*context.requester, context.sequence);
             sampled = RelayTraceSampled(sample_key, period);
@@ -201,8 +232,11 @@ class HipRelayBatchCopier {
 
     hipError_t Enqueue(RelayCopyTrace* trace, void** dsts, void** srcs,
                        size_t* sizes, size_t count, size_t* failed,
-                       hipStream_t stream) {
+                       hipStream_t stream, bool nocu = false) {
         auto call = [&] {
+            if (count == 1 && nocu)
+                return runtime_.CopyAsyncNoCU(dsts[0], srcs[0], sizes[0],
+                                              stream);
             return count == 1
                        ? runtime_.CopyAsync(dsts[0], srcs[0], sizes[0], stream)
                        : runtime_.CopyBatch(dsts, srcs, sizes, count, failed,
@@ -283,10 +317,18 @@ class HipRelayBatchCopier {
             // on the same ordered stream. A refused piece stops further
             // submissions; what was queued before it is drained, never
             // resubmitted.
+            // MC_RELAY_D2D_NOCU selects the NoCU API kind for device-to-device
+            // pieces. The pointers are classified only when it is on.
+            const bool d2d_nocu = runtime_.D2DNoCU();
             for (size_t i = 0; ok && i < pieces.size(); ++i) {
+                const bool nocu =
+                    d2d_nocu &&
+                    RelayPieceUsesNoCU(runtime_.ClassifyPointer(dsts[i]),
+                                       runtime_.ClassifyPointer(srcs[i]));
                 ok = Check(Enqueue(trace, &dsts[i], &srcs[i], &sizes[i], 1,
-                                   nullptr, entry.stream),
+                                   nullptr, entry.stream, nocu),
                            "enqueue piece copy", device);
+                if (nocu && trace) ++trace->nocu_attempted_pieces;
             }
             return Drain(entry.stream, device, trace) && ok;
         }

@@ -83,6 +83,12 @@ class GatedStaging final : public DeviceRelayStaging {
         return DeviceRelayStaging::copyInBatchFromReadySource(pieces);
     }
     std::atomic<size_t> ready_copy_in_batches{0};
+    bool copyOutBatchToReadyDestination(
+        const std::vector<CopyPiece>& pieces) override {
+        ++ready_copy_out_batches;
+        return DeviceRelayStaging::copyOutBatchToReadyDestination(pieces);
+    }
+    std::atomic<size_t> ready_copy_out_batches{0};
 
     bool isHostMemory(const void* address) const override {
         if (on_host_check) on_host_check();
@@ -284,6 +290,44 @@ TEST_F(DeviceRelayTest, SourceReadyBelongsToOneWriteOperationAndExcludesReads) {
     EXPECT_EQ(requester.staging->ready_copy_in_batches, 3u);
     EXPECT_EQ(owner.staging->ready_copy_in_batches, 0u);
     EXPECT_EQ(fallbacks, 0);
+}
+
+TEST_F(DeviceRelayTest, DestinationReadyOnlyBelongsToStagedRead) {
+    start();
+    auto data = pattern(2 * kSlot + 97, 101);
+    auto put = requester.relay->submit(
+        {{owner.name, data.data(), remote(0), data.size()}},
+        TransferRequest::WRITE, countingFallback(), false, true);
+    ASSERT_TRUE(put);
+    ASSERT_EQ(TransferFuture(put).get(), ErrorCode::OK);
+    EXPECT_EQ(requester.staging->ready_copy_in_batches, 0u);
+    EXPECT_EQ(requester.staging->ready_copy_out_batches, 0u);
+    std::vector<char> out(data.size());
+    for (bool ready : {false, true, false}) {
+        auto get = requester.relay->submit(
+            {{owner.name, out.data(), remote(0), out.size()}},
+            TransferRequest::READ, countingFallback(), false, ready);
+        ASSERT_TRUE(get);
+        ASSERT_EQ(TransferFuture(get).get(), ErrorCode::OK);
+        EXPECT_EQ(out, data);
+    }
+    EXPECT_EQ(requester.staging->ready_copy_out_batches, 3u);
+    EXPECT_EQ(owner.staging->ready_copy_out_batches, 0u);
+    EXPECT_EQ(requester.staging->ready_copy_in_batches, 0u);
+    EXPECT_EQ(fallbacks, 0);
+}
+
+TEST_F(DeviceRelayTest, RefusedOwnerDoesNotCopyIntoReadyDestination) {
+    start();
+    std::vector<char> out(kSlot, 'x');
+    auto get = requester.relay->submit(
+        {{owner.name, out.data(), remote(kRegion), out.size()}},
+        TransferRequest::READ, countingFallback(), false, true);
+    ASSERT_TRUE(get);
+    ASSERT_EQ(TransferFuture(get).get(), ErrorCode::OK);
+    EXPECT_EQ(requester.staging->ready_copy_out_batches, 0u);
+    EXPECT_EQ(out, std::vector<char>(kSlot, 'x'));
+    EXPECT_EQ(fallbacks, 1);
 }
 
 TEST_F(DeviceRelayTest, ReadyWriteDoesNotMarkAnotherOperationWhilePending) {
@@ -603,6 +647,24 @@ TEST_F(DeviceRelayTest, UnfencedRequestRetiresItsSlot) {
     const auto stats = requester.relay->stats();
     EXPECT_EQ(stats.failed_ops, 1u);
     EXPECT_EQ(stats.retired_slots, 1u);
+    owner.staging->open();
+}
+
+TEST_F(DeviceRelayTest, UnknownOwnerReadRetiresWithoutReadyCopyOut) {
+    DeviceRelayOptions options;
+    options.rpc_timeout = std::chrono::milliseconds(100);
+    start(options);
+    std::vector<char> out(4096, 'x');
+    owner.staging->closeIn();
+    auto get = requester.relay->submit(
+        {{owner.name, out.data(), remote(0), out.size()}},
+        TransferRequest::READ, countingFallback(), false, true);
+    ASSERT_TRUE(get);
+    EXPECT_EQ(TransferFuture(get).get(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_EQ(requester.staging->ready_copy_out_batches, 0u);
+    EXPECT_EQ(out, std::vector<char>(4096, 'x'));
+    EXPECT_EQ(requester.relay->stats().retired_slots, 1u);
+    EXPECT_EQ(fallbacks, 0);
     owner.staging->open();
 }
 
@@ -1066,6 +1128,27 @@ TEST_F(DeviceRelayDirectTest, RegisteredDeviceBufferSkipsTheSlot) {
     EXPECT_EQ(fallbacks, 0);
 }
 
+TEST_F(DeviceRelayDirectTest, DestinationReadyDoesNotChangeDirectCopies) {
+    const size_t size = 2 * kSlot + 5;
+    startDirect(size, /*reachable=*/true);
+    auto data = pattern(size, 107);
+    std::memcpy(buffer.data(), data.data(), size);
+    ASSERT_EQ(run({{owner.name, buffer.data(), remote(64), size}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    std::fill(buffer.begin(), buffer.end(), 0);
+    auto get = requester.relay->submit(
+        {{owner.name, buffer.data(), remote(64), size}}, TransferRequest::READ,
+        countingFallback(), false, true);
+    ASSERT_TRUE(get);
+    ASSERT_EQ(TransferFuture(get).get(), ErrorCode::OK);
+    EXPECT_EQ(buffer, data);
+    EXPECT_EQ(requester.staging->ready_copy_out_batches, 0u);
+    EXPECT_EQ(owner.staging->ready_copy_out_batches, 0u);
+    EXPECT_EQ(requester.relay->stats().direct_rounds, 5u);
+    EXPECT_EQ(requester.relay->stats().slot_rounds, 1u);
+}
+
 TEST(DeviceRelayOptionsTest, DirectRoundsAreOptIn) {
     EXPECT_FALSE(DeviceRelayOptions{}.direct);
     EXPECT_EQ(DeviceRelayOptions{}.max_rounds_in_flight, 1u);
@@ -1489,6 +1572,48 @@ TEST_F(DeviceRelaySubmitterTest, SourceReadySurvivesMixedPathBatchSplitting) {
     ASSERT_TRUE(ordinary);
     ASSERT_EQ(ordinary->get(), ErrorCode::OK);
     EXPECT_EQ(requester.staging->ready_copy_in_batches, 2u);
+}
+
+TEST_F(DeviceRelaySubmitterTest, DestinationReadyPropagatesThroughSingleRead) {
+    startSubmitter();
+    auto data = pattern(kSlot + 19, 103);
+    std::memcpy(owner.region, data.data(), data.size());
+    std::vector<char> out(data.size());
+    std::vector<Slice> back{{out.data(), out.size()}};
+    for (bool ready : {false, true, false}) {
+        auto get = submitter->submit(
+            replica(0, out.size()), back, TransferRequest::READ,
+            TransferIntent::kForegroundGet, false, ready);
+        ASSERT_TRUE(get);
+        ASSERT_EQ(get->get(), ErrorCode::OK);
+        EXPECT_EQ(out, data);
+    }
+    EXPECT_EQ(requester.staging->ready_copy_out_batches, 2u);
+    EXPECT_EQ(owner.staging->ready_copy_out_batches, 0u);
+}
+
+TEST_F(DeviceRelaySubmitterTest, DestinationReadySurvivesMixedReadSplitting) {
+    startSubmitter();
+    auto local = pattern(4096, 105), remote_data = pattern(kSlot + 13, 106);
+    std::memcpy(requester.region, local.data(), local.size());
+    std::memcpy(owner.region, remote_data.data(), remote_data.size());
+    std::vector<Replica::Descriptor> replicas{ownReplica(0, local.size()),
+                                              replica(0, remote_data.size())};
+    std::vector<char> local_out(local.size()), remote_out(remote_data.size());
+    std::vector<std::vector<Slice>> back{
+        {{local_out.data(), local_out.size()}},
+        {{remote_out.data(), remote_out.size()}}};
+    for (bool ready : {false, true, false}) {
+        auto get = submitter->submit_batch(
+            replicas, back, TransferRequest::READ,
+            TransferIntent::kForegroundGet, false, ready);
+        ASSERT_TRUE(get);
+        ASSERT_EQ(get->get(), ErrorCode::OK);
+        EXPECT_EQ(local_out, local);
+        EXPECT_EQ(remote_out, remote_data);
+    }
+    EXPECT_EQ(requester.staging->ready_copy_out_batches, 2u);
+    EXPECT_EQ(owner.staging->ready_copy_out_batches, 0u);
 }
 
 TEST_F(DeviceRelaySubmitterTest, PutAndGetAreRelayed) {

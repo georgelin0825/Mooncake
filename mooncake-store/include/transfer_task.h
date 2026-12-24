@@ -733,7 +733,8 @@ class TransferSubmitter {
                                          std::vector<Slice>& slices,
                                          TransferRequest::OpCode op_code,
                                          TransferIntent intent,
-                                         bool source_ready);
+                                         bool source_ready,
+                                         bool destination_ready = false);
 
     /**
      * @brief Submit a range read: read [src_offset, src_offset+size) from
@@ -765,7 +766,7 @@ class TransferSubmitter {
         const std::vector<Replica::Descriptor>& replicas,
         std::vector<std::vector<Slice>>& all_slices,
         TransferRequest::OpCode op_code, TransferIntent intent,
-        bool source_ready);
+        bool source_ready, bool destination_ready = false);
 
     std::optional<TransferFuture> submit_batch_get_offload_object(
         const std::string& transfer_engine_addr,
@@ -857,12 +858,13 @@ class TransferSubmitter {
         const std::vector<Slice>& slices, const TransferRequest::OpCode op_code,
         uint64_t src_offset = 0,
         TransferIntent intent = TransferIntent::kUnspecified,
-        bool source_ready = false);
+        bool source_ready = false, bool destination_ready = false);
 
     std::optional<TransferFuture> submitMemoryReadOperation(
         const AllocatedBuffer::Descriptor& handle,
         const std::vector<Slice>& slices, uint64_t src_offset,
-        TransferIntent intent = TransferIntent::kUnspecified);
+        TransferIntent intent = TransferIntent::kUnspecified,
+        bool destination_ready = false);
 
     std::optional<TransferFuture> submitMemoryWriteOperation(
         const AllocatedBuffer::Descriptor& handle,
@@ -897,14 +899,15 @@ class TransferSubmitter {
         const std::vector<DeviceRelayPart>& parts,
         TransferRequest::OpCode op_code, TransferIntent intent,
         const std::vector<store::DeviceRelayRoute>* routes = nullptr,
-        bool source_ready = false);
+        bool source_ready = false, bool destination_ready = false);
     // submit_batch(), with the relay's route of every replica when a caller
     // that cut a batch computed them already.
     std::optional<TransferFuture> submitBatch(
         const std::vector<Replica::Descriptor>& replicas,
         std::vector<std::vector<Slice>>& all_slices,
         TransferRequest::OpCode op_code, TransferIntent intent,
-        const std::vector<store::DeviceRelayRoute>* routes, bool source_ready);
+        const std::vector<store::DeviceRelayRoute>* routes, bool source_ready,
+        bool destination_ready);
     // Where `part` goes as a whole: the relay, the engine, or with the
     // strict relay nowhere (`reason` says why).
     store::DeviceRelayRoute relayRoute(const DeviceRelayPart& part,
@@ -923,7 +926,7 @@ class TransferSubmitter {
         const std::vector<Replica::Descriptor>& replicas,
         const std::vector<std::vector<Slice>>& all_slices,
         const std::vector<BatchPath>& paths, TransferRequest::OpCode op_code,
-        TransferIntent intent, bool source_ready);
+        TransferIntent intent, bool source_ready, bool destination_ready);
 };
 
 }  // namespace mooncake

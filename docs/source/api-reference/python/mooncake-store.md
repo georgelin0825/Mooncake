@@ -3209,7 +3209,7 @@ has gained a virtual method. The new option adds no master or owner RPC fields.
 Retrieve multiple objects into pre-registered buffers (zero-copy).
 
 ```python
-def batch_get_into(self, keys: List[str], buffer_ptrs: List[int], sizes: List[int]) -> List[int]
+def batch_get_into(self, keys: List[str], buffer_ptrs: List[int], sizes: List[int], *, destination_ready: bool = False) -> List[int]
 ```
 
 **Parameters:**
@@ -3221,6 +3221,38 @@ def batch_get_into(self, keys: List[str], buffer_ptrs: List[int], sizes: List[in
 - `List[int]`: List of bytes read for each operation (positive = success, negative = error)
 
 ⚠️ **Store-managed Buffer Required**: All buffers must resolve to Store-managed registered memory before batch zero-copy operations.
+
+`destination_ready` defaults to `False`. An explicit `True` declares that
+all previous accesses to the destination ranges have completed and that the
+caller holds those ranges exclusively writable until this call completes.
+If completion is uncertain after an error, the caller must retain the buffers
+and prevent reuse until the outstanding accesses have settled.
+
+This option only allows staged requester relay READ copy-out to omit its
+null-stream dependency after a successful owner response. Direct owner copies,
+Transfer Engine fallback, local memcpy, disk reads and duplicate-key fan-out
+retain their existing behavior. Source production still completes through the
+owner RPC protocol. The copy's completion wait and failure handling remain in
+place.
+
+`supports_get_destination_ready()` returns whether this instance supports the
+local-client contract. Older bindings do not provide this method. Check the
+capability before submitting data. Dummy-client mode rejects an explicit
+`destination_ready=True` with `INVALID_PARAMS` before submission. Do not retry
+a failed native call without the keyword, since an exception can occur after
+submission.
+
+This adds a local Python keyword and a C++ implementation parameter. The
+existing Python three-argument call, PyClient virtual interface and relay wire
+protocol are unchanged. Native C++ components must be rebuilt together.
+
+With `MC_RELAY_TRACE_SAMPLE=N`, requester-slot copies now use the same
+requester/sequence sampling decision as owner copies. The default remains
+zero, with sampling disabled. Slow-call threshold reporting is unchanged.
+This lets successful staged GET copy-out calls below the slow threshold report
+whether the producer event was skipped and which copy kind was attempted.
+For example, `N=128` adds approximately one sampled requester-copy record per
+128 sequences. Logging overhead for this extension has not been measured.
 
 **Example:**
 

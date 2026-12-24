@@ -343,7 +343,7 @@ class Client {
         const std::vector<std::string>& object_keys,
         const std::vector<QueryResult>& query_results,
         std::unordered_map<std::string, std::vector<Slice>>& slices,
-        bool group_by_target = false);
+        bool group_by_target = false, bool destination_ready = false);
 
     /**
      * @brief Stores data with replication
