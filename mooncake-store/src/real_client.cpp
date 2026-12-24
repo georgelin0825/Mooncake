@@ -174,7 +174,8 @@ std::shared_ptr<RegisteredPinnedRegion> TryPinStoreSegment(
 #ifdef USE_HIP
     // Startup-only evidence for the actual registered Store allocation.
     // Keep this separate from the per-transport mapping-event budget.
-    if (region && protocol == "hip" && std::strcmp(segment_owner, "setup") == 0 &&
+    if (region && protocol == "hip" &&
+        std::strcmp(segment_owner, "setup") == 0 &&
         hip_mapping_trace::ParseLimit(getenv("MC_HIP_MAPPING_TRACE")) > 0) {
         const hipError_t prior = hipPeekAtLastError();
         int attr_rc = -1;
@@ -693,8 +694,23 @@ class RealClient::OffloadRestoreLease {
                 .count());
     }
 
+    // Checked after the transfer. The owner started its lease later than this
+    // reader's clock, so an unexpired one means the staging was not reused
+    // while it was read, by whatever path.
     bool LeaseExpired() const {
-        return !local_batch_ && ElapsedMs() >= response_.gc_ttl_ms;
+        if (local_batch_ || ElapsedMs() < response_.gc_ttl_ms) return false;
+        LOG_EVERY_N(WARNING, 100)
+            << "Dropped an SSD read from " << endpoint_ << " that took "
+            << ElapsedMs() << "ms, longer than the owner keeps its staging ("
+            << response_.gc_ttl_ms << "ms); " << google::COUNTER
+            << " so far. See MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS";
+        return true;
+    }
+
+    // Whether to read the owner's staging through the device relay.
+    bool Relayable() const {
+        return !local_batch_ && owner_->offload_relay_reads_ &&
+               response_.relayable.value_or(false);
     }
 
    private:
@@ -8300,7 +8316,7 @@ void RealClient::execute_session_local_disk_range_reads(
         }
         auto transfer = client_->BatchTransferReadOffloadRanges(
             lease.response().transfer_engine_addr, remote_bases, remote_sizes,
-            range_slices, range_offsets);
+            range_slices, range_offsets, lease.Relayable());
         if (!SessionBackendResultCountMatches(
                 "Session LOCAL_DISK BatchTransferReadOffloadRanges",
                 entry_requests.size(), transfer.size())) {
@@ -10928,10 +10944,12 @@ RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
                    << result.error();
         co_return tl::make_unexpected(result.error());
     }
-    co_return BatchGetOffloadObjectResponse(
+    BatchGetOffloadObjectResponse response(
         result.value().batch_id, std::move(result.value().pointers),
         client_->GetSegmentEndpoint(),
         file_storage_->config_.client_buffer_gc_ttl_ms);
+    response.relayable = file_storage_->StagingRelayable();
+    co_return response;
 }
 
 async_simple::coro::Lazy<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
@@ -10968,10 +10986,12 @@ RealClient::batch_get_offload_object_ranges(
                    << result.error();
         co_return tl::make_unexpected(result.error());
     }
-    co_return BatchGetOffloadObjectResponse(
+    BatchGetOffloadObjectResponse response(
         result.value().batch_id, std::move(result.value().pointers),
         client_->GetSegmentEndpoint(),
         file_storage_->config_.client_buffer_gc_ttl_ms);
+    response.relayable = file_storage_->StagingRelayable();
+    co_return response;
 }
 
 bool RealClient::release_offload_buffer(uint64_t batch_id) {
@@ -11339,7 +11359,8 @@ RealClient::batch_get_into_offload_object_internal(
         lease.response().transfer_engine_addr, keys, lease.response().pointers,
         objects,
         lease.local_batch() ? OffloadBufferAccess::kLocalAddress
-                            : OffloadBufferAccess::kTransferEngine);
+                            : OffloadBufferAccess::kTransferEngine,
+        TransferIntent::kForegroundGet, lease.Relayable());
     const auto elapsed_time = lease.ElapsedMs();
     if (!chunk_of_split_read || VLOG_IS_ON(1)) {
         LOG(INFO) << "Time taken for batch_get_into_offload_object_internal: "

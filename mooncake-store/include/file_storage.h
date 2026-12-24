@@ -140,6 +140,12 @@ class FileStorage {
                pinned_staging_restore_;
     }
 
+    // Whether other clients can read the staging buffer through this client's
+    // device relay (MOONCAKE_OFFLOAD_RELAY).
+    [[nodiscard]] bool StagingRelayable() const {
+        return staging_relayable_.load(std::memory_order_acquire);
+    }
+
     // Allocate request-scoped staging from the fixed-capacity accelerator-
     // pinned restore arena. The returned handle releases its sub-allocation
     // back to the arena; FileStorage retains ownership of the backing memory.
@@ -227,6 +233,9 @@ class FileStorage {
     friend class FileStorageShutdownTestPeer;
     std::mutex shutdown_mutex_;
     bool staging_registered_ = false;
+    // The staging buffer is a region of the client's relay. Requests of peers
+    // read it then, until Shutdown removes it.
+    std::atomic<bool> staging_relayable_{false};
     ErrorCode shutdown_error_ = ErrorCode::OK;
     friend class FileStoragePromotionTest;
     // TEST_F bodies are generated subclasses and do not inherit the fixture's
@@ -471,6 +480,7 @@ class FileStorage {
     // Same-process restores may stage in client_buffer_allocator_ as pinned
     // memory.
     bool pinned_staging_restore_ = false;
+    bool staging_pinned_ = false;
     // Set if reads wait for staging. Shared with each AllocatedBatch, which
     // reports its release and may outlive this object.
     std::chrono::milliseconds staging_wait_{0};

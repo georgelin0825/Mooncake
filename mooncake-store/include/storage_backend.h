@@ -334,6 +334,10 @@ struct FileStorageConfig {
     // warning, if it cannot be registered.
     bool pin_staging = false;
 
+    // Let other clients read the buffer above through the device relay, and
+    // read theirs that way. Both the owner and the reader need it.
+    bool relay_reads = false;
+
     // How long a read of offloaded objects waits for space in the buffer above
     // before it fails with BUFFER_OVERFLOW; 0 fails it at once. Capped at half
     // of client_buffer_gc_ttl_ms, because the wait counts against the reader's
@@ -391,6 +395,8 @@ struct FileStorageConfig {
      * @return FileStorageConfig with values from env or defaults
      */
     static FileStorageConfig FromEnvironment();
+    // relay_reads alone, for a reader that has no storage of its own.
+    static bool RelayReadsFromEnvironment();
 };
 
 // A window inside one stored value. `offset` is relative to the value, not

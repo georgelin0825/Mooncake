@@ -351,6 +351,7 @@ void FileStorage::PinStagingBuffer(AlignedClientBufferAllocator& staging,
         return;
     }
     staging.set_pinned_region(std::move(region));
+    staging_pinned_ = true;
     pinned_staging_restore_ =
         client_ && client_->CanUseLocalMemcpy(client_->GetSegmentEndpoint());
     LOG(INFO) << "SSD offload staging buffer is pinned, size=" << staging.size()
@@ -393,6 +394,11 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
     }
     // A metadata rescan can still be reading through the storage backend.
     if (rescan_future_.valid()) rescan_future_.wait();
+    if (staging_relayable_.exchange(false)) {
+        // Readers may still hold pointers into the buffer: this waits for the
+        // relay requests running on it and turns later ones away.
+        client_->RemoveRelayRegion(client_buffer_allocator_->getBase());
+    }
     if (staging_registered_) {
         auto result = client_->unregisterLocalMemory(
             client_buffer_allocator_->getBase(), true);
@@ -2377,6 +2383,24 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
         return error_code;
     }
     staging_registered_ = true;
+    if (config_.relay_reads) {
+        void* const base = client_buffer_allocator_->getBase();
+        const size_t size = client_buffer_allocator_->size();
+        if (!client_->AddRelayRegion(base, size)) {
+            LOG(WARNING) << "MOONCAKE_OFFLOAD_RELAY is set but this client "
+                            "serves no device relay: its SSD objects are not "
+                            "relayed";
+        } else {
+            staging_relayable_.store(true, std::memory_order_release);
+            LOG(INFO) << "SSD offload staging buffer is served through the "
+                         "device relay, size="
+                      << size;
+            if (!staging_pinned_)
+                LOG(WARNING) << "The relayed SSD offload staging buffer is not "
+                                "pinned: copies from it will be slow. Set "
+                                "MOONCAKE_OFFLOAD_PIN_STAGING=1";
+        }
+    }
     return {};
 }
 

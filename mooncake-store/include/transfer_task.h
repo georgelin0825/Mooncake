@@ -775,7 +775,15 @@ class TransferSubmitter {
         const std::unordered_map<std::string, std::vector<Slice>>&
             batched_slices,
         OffloadBufferAccess buffer_access,
-        TransferIntent intent = TransferIntent::kUnspecified);
+        TransferIntent intent = TransferIntent::kUnspecified,
+        bool relayable = false);
+
+    // Reads ranges of SSD objects staged at `endpoint`, whose client serves
+    // them through its relay. Nullopt when they are the engine's to carry:
+    // submitNativeScatter() then.
+    std::optional<TransferFuture> submitOffloadRanges(
+        const std::string& endpoint,
+        const std::vector<TransferEngine::ScatterTransferRange>& ranges);
 
     [[nodiscard]] bool canUseLocalMemcpy(const std::string& endpoint) const;
 
@@ -907,6 +915,13 @@ class TransferSubmitter {
         std::vector<store::DeviceRelayTransfer> transfers,
         TransferRequest::OpCode op_code, TransferIntent intent,
         bool source_ready);
+    // Reads from the staging buffer SSD objects are loaded into, one host
+    // allocation of the client at `endpoint`. `relayable`: that client serves
+    // it through its relay. Nullopt when the reads are the engine's.
+    std::optional<TransferFuture> submitOffloadRelay(
+        const std::string& endpoint,
+        const std::vector<store::DeviceRelayTransfer>& transfers,
+        TransferIntent intent, bool relayable);
     // submit_batch(), with the relay's route of every replica when a caller
     // that cut a batch computed them already.
     std::optional<TransferFuture> submitBatch(

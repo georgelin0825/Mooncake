@@ -76,6 +76,13 @@ bool ParseSwitch(const char* name, const std::string& value) {
 
 }  // namespace
 
+bool FileStorageConfig::RelayReadsFromEnvironment() {
+    return ParseSwitch(
+        "MOONCAKE_OFFLOAD_RELAY",
+        Environ::ReadOr(FileStorageEnvironmentVariables::MOONCAKE_OFFLOAD_RELAY,
+                        std::string{}));
+}
+
 FileStorageConfig FileStorageConfig::FromEnvironment() {
     FileStorageConfig config;
     using Variables = FileStorageEnvironmentVariables;
@@ -120,6 +127,7 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
         ParseSwitch("MOONCAKE_OFFLOAD_PIN_STAGING",
                     Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_PIN_STAGING,
                                     std::string{}));
+    config.relay_reads = RelayReadsFromEnvironment();
     config.staging_wait_ms = Environ::ReadOr(
         Variables::MOONCAKE_OFFLOAD_STAGING_WAIT_MS, config.staging_wait_ms);
 

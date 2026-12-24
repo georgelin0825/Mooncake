@@ -1941,7 +1941,7 @@ TransferSubmitter::submit_batch_get_offload_object(
     const std::string& transfer_engine_addr,
     const std::vector<std::string>& keys, const std::vector<uint64_t>& pointers,
     const std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
-    OffloadBufferAccess buffer_access, TransferIntent intent) {
+    OffloadBufferAccess buffer_access, TransferIntent intent, bool relayable) {
     if (keys.size() != pointers.size()) {
         LOG(ERROR) << "Mismatched offload transfer argument counts";
         return std::nullopt;
@@ -1958,42 +1958,9 @@ TransferSubmitter::submit_batch_get_offload_object(
         return std::nullopt;
     }
 
-    // The offload buffer is host memory of its owner, which this path does
-    // not relay: with the strict relay, it only reads this host's.
-    if (!use_local_memcpy && device_relay_ && device_relay_->strict()) {
-        store::DeviceRelayRefusal reason = store::DeviceRelayRefusal::kOther;
-        if (device_relay_->route(transfer_engine_addr, 0, 0, {}, &reason) !=
-            store::DeviceRelayRoute::kEngine)
-            return refusedTransfer(reason, transfer_engine_addr);
-    }
-
-    std::vector<TransferRequest> requests;
-    std::vector<MemcpyOperation> operations;
+    // Checked before anything moves.
+    std::vector<store::DeviceRelayTransfer> reads;
     constexpr uint64_t kMaxAddress = std::numeric_limits<uint64_t>::max();
-    SegmentHandle seg = 0;
-    if (!use_local_memcpy) {
-        // Open once: all keys share the same transfer endpoint.
-#ifdef USE_TENT
-        if (tent_engine_) {
-            tent::SegmentID seg_id;
-            auto status =
-                tent_engine_->openSegment(seg_id, transfer_engine_addr);
-            if (!status.ok()) {
-                LOG(ERROR) << "Failed to open segment " << transfer_engine_addr;
-                return std::nullopt;
-            }
-            seg = seg_id;
-        } else
-#endif
-        {
-            seg = engine_.openSegment(transfer_engine_addr);
-            if (seg == static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
-                LOG(ERROR) << "Failed to open segment " << transfer_engine_addr;
-                return std::nullopt;
-            }
-        }
-    }
-
     for (size_t i = 0; i < keys.size(); ++i) {
         const auto& key = keys[i];
         auto it = batched_slices.find(key);
@@ -2009,25 +1976,126 @@ TransferSubmitter::submit_batch_get_offload_object(
                 LOG(ERROR) << "Invalid offload transfer range for key: " << key;
                 return std::nullopt;
             }
-            if (use_local_memcpy) {
-                operations.emplace_back(
-                    slice.ptr,
-                    reinterpret_cast<const void*>(pointers[i] + offset),
-                    slice.size);
-            } else {
-                requests.emplace_back(TransferRequest{
-                    .opcode = TransferRequest::READ,
-                    .source = static_cast<char*>(slice.ptr),
-                    .target_id = seg,
-                    .target_offset = pointers[i] + offset,
-                    .length = slice.size,
-                });
-            }
+            reads.push_back({transfer_engine_addr, slice.ptr,
+                             pointers[i] + offset, slice.size});
             offset += slice.size;
         }
     }
-    return use_local_memcpy ? submitMemcpyOperations(std::move(operations))
-                            : submitTransfer(requests, intent);
+
+    if (use_local_memcpy) {
+        std::vector<MemcpyOperation> operations;
+        operations.reserve(reads.size());
+        for (const auto& read : reads) {
+            operations.emplace_back(read.local,
+                                    reinterpret_cast<const void*>(read.remote),
+                                    read.length);
+        }
+        return submitMemcpyOperations(std::move(operations));
+    }
+
+    if (auto relayed =
+            submitOffloadRelay(transfer_engine_addr, reads, intent, relayable))
+        return relayed;
+
+    // Open once: all keys share the same transfer endpoint.
+    SegmentHandle seg = 0;
+#ifdef USE_TENT
+    if (tent_engine_) {
+        tent::SegmentID seg_id;
+        auto status = tent_engine_->openSegment(seg_id, transfer_engine_addr);
+        if (!status.ok()) {
+            LOG(ERROR) << "Failed to open segment " << transfer_engine_addr;
+            return std::nullopt;
+        }
+        seg = seg_id;
+    } else
+#endif
+    {
+        seg = engine_.openSegment(transfer_engine_addr);
+        if (seg == static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
+            LOG(ERROR) << "Failed to open segment " << transfer_engine_addr;
+            return std::nullopt;
+        }
+    }
+
+    std::vector<TransferRequest> requests;
+    requests.reserve(reads.size());
+    for (const auto& read : reads) {
+        requests.emplace_back(TransferRequest{
+            .opcode = TransferRequest::READ,
+            .source = static_cast<char*>(read.local),
+            .target_id = seg,
+            .target_offset = read.remote,
+            .length = read.length,
+        });
+    }
+    return submitTransfer(requests, intent);
+}
+
+std::optional<TransferFuture> TransferSubmitter::submitOffloadRanges(
+    const std::string& endpoint,
+    const std::vector<TransferEngine::ScatterTransferRange>& ranges) {
+    std::vector<store::DeviceRelayTransfer> reads;
+    for (const auto& range : ranges) {
+        for (size_t i = 0; i < range.lengths.size(); ++i) {
+            const size_t length = range.lengths[i];
+            if (length == 0) continue;
+            const size_t local = range.local_offsets[i];
+            const size_t remote = range.remote_offsets[i];
+            // The scatter path reports what is wrong with a range.
+            if (!range.local_buffer || length > range.local_capacity ||
+                local > range.local_capacity - length ||
+                length > range.remote_size ||
+                remote > range.remote_size - length)
+                return std::nullopt;
+            reads.push_back({endpoint,
+                             static_cast<char*>(range.local_buffer) + local,
+                             range.remote_base_offset + remote, length});
+        }
+    }
+    return submitOffloadRelay(endpoint, reads, TransferIntent::kForegroundGet,
+                              /*relayable=*/true);
+}
+
+std::optional<TransferFuture> TransferSubmitter::submitOffloadRelay(
+    const std::string& endpoint,
+    const std::vector<store::DeviceRelayTransfer>& transfers,
+    TransferIntent intent, bool relayable) {
+    if (tent_engine_ || !device_relay_ || transfers.empty())
+        return std::nullopt;
+    store::DeviceRelayRefusal reason = store::DeviceRelayRefusal::kOther;
+    if (!relayable) {
+        // Host memory its owner does not relay: with the strict relay, only
+        // this host's is in reach.
+        if (device_relay_->strict() &&
+            device_relay_->route(endpoint, 0, 0, {}, &reason) !=
+                store::DeviceRelayRoute::kEngine)
+            return refusedTransfer(reason, endpoint);
+        return std::nullopt;
+    }
+    // One route for all of them: the remote side is one host allocation.
+    uint64_t begin = std::numeric_limits<uint64_t>::max();
+    uint64_t end = 0;
+    std::vector<Slice> slices;
+    slices.reserve(transfers.size());
+    for (const auto& transfer : transfers) {
+        begin = std::min(begin, transfer.remote);
+        end = std::max(end, transfer.remote + transfer.length);
+        slices.push_back(Slice{transfer.local, transfer.length});
+    }
+    switch (
+        device_relay_->route(endpoint, begin, end - begin, slices, &reason)) {
+        case store::DeviceRelayRoute::kEngine:
+            return std::nullopt;
+        case store::DeviceRelayRoute::kRefuse:
+            return refusedTransfer(reason, endpoint);
+        case store::DeviceRelayRoute::kRelay:
+            break;
+    }
+    // A redo on the engine reads the same staging: the reader checks its
+    // lease on it after the transfer, whichever way it went.
+    return submitRelayTransfers(endpoint, transfers, TransferRequest::READ,
+                                intent, /*source_ready=*/false);
 }
 
 void TransferSubmitter::appendMemcpyOperations(

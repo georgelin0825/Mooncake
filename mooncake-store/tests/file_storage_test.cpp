@@ -3267,6 +3267,143 @@ TEST_F(FileStorageTest, PinStagingServesLocalRestoresWithLocalMemcpy) {
     }
 }
 
+// The staging buffer is the relay's for as long as the storage lives: a reader
+// that kept a pointer is turned away afterwards, not served freed memory.
+TEST_F(FileStorageTest, RelayServesStagingUntilShutdown) {
+    ScopedEnv size("MC_STORE_DEVICE_RELAY_SIZE_MB", "16");
+    ScopedEnv slot("MC_STORE_DEVICE_RELAY_SLOT_MB", "1");
+    ScopedEnv same_host("MC_STORE_DEVICE_RELAY_SAME_HOST", "1");
+    ScopedEnv strict("MC_STORE_DEVICE_RELAY_STRICT", "1");
+    ScopedEnv host("MC_STORE_DEVICE_RELAY_HOST_STAGING", "1");
+    const auto relay_port = std::to_string(getFreeTcpPort());
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                 .set_enable_offload(true)
+                                 .set_default_kv_lease_ttl(0)
+                                 .set_root_fs_dir("")
+                                 .build()));
+    auto make_client = [&] {
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto client = Client::Create(endpoint, "P2PHANDSHAKE", "tcp",
+                                     std::nullopt, master.master_address());
+        return client ? *client : nullptr;
+    };
+    std::shared_ptr<Client> owner, reader;
+    {
+        ScopedEnv port("MC_STORE_DEVICE_RELAY_PORT", relay_port.c_str());
+        owner = make_client();
+    }
+    ASSERT_TRUE(owner);
+    const std::string segment = owner->GetSegmentEndpoint();
+    {
+        const std::string peers = segment + "=127.0.0.1:" + relay_port;
+        ScopedEnv peer("MC_STORE_DEVICE_RELAY_PEERS", peers.c_str());
+        reader = make_client();
+    }
+    ASSERT_TRUE(reader);
+
+    FakePins::Reset();
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 4 * 1024 * 1024;
+    {
+        // Off by default.
+        auto storage = MakePinnedStorage(config, owner, "localhost:9003");
+        ASSERT_TRUE(storage->Init());
+        EXPECT_FALSE(storage->StagingRelayable());
+    }
+    config.pin_staging = true;
+    config.relay_reads = true;
+    auto storage = MakePinnedStorage(config, owner, "localhost:9003");
+    ASSERT_TRUE(storage->Init());
+    ASSERT_TRUE(storage->StagingRelayable());
+
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> batch_data;
+    ASSERT_TRUE(FileStorageBatchOffload(*storage, keys, sizes, batch_data));
+    auto staged = storage->BatchGet(keys, sizes);
+    ASSERT_TRUE(staged);
+    auto read = [&](std::string& out) {
+        out.assign(sizes[0], 'Z');
+        return reader->BatchGetOffloadObject(
+            segment, {keys[0]}, {staged->pointers[0]},
+            {{keys[0], {{out.data(), out.size()}}}},
+            OffloadBufferAccess::kTransferEngine,
+            TransferIntent::kForegroundGet, true);
+    };
+    std::string out;
+    EXPECT_TRUE(read(out));
+    EXPECT_EQ(out, batch_data.at(keys[0]));
+    const auto served = owner->GetDeviceRelayForTesting()->stats();
+    EXPECT_EQ(served.served_requests, 1u);
+
+    // Only the storage goes; the client and its relay go on.
+    storage.reset();
+    EXPECT_EQ(FakePins::unpins, 1);
+    const auto after = read(out);
+    ASSERT_FALSE(after);
+    EXPECT_EQ(after.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(out, std::string(out.size(), 'Z'));
+    EXPECT_EQ(owner->GetDeviceRelayForTesting()->stats().rejected_requests, 1u);
+}
+
+// Without a relay to serve it the switch changes nothing.
+TEST_F(FileStorageTest, RelaySwitchWithoutARelay) {
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(
+        InProcMasterConfigBuilder().set_enable_offload(true).build()));
+    const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    // Strict without staging memory: such a relay refuses but serves nothing.
+    ScopedEnv strict("MC_STORE_DEVICE_RELAY_STRICT", "1");
+    auto client = Client::Create(endpoint, "P2PHANDSHAKE", "tcp", std::nullopt,
+                                 master.master_address());
+    ASSERT_TRUE(client);
+    ASSERT_TRUE((*client)->GetDeviceRelayForTesting());
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 4 * 1024 * 1024;
+    config.relay_reads = true;
+    FakePins::Reset();
+    auto storage = MakePinnedStorage(config, *client, endpoint);
+    ASSERT_TRUE(storage->Init());
+    EXPECT_FALSE(storage->StagingRelayable());
+}
+
+// The response as owners and readers without relay support know it.
+struct OldOffloadResponse {
+    uint64_t batch_id;
+    std::vector<uint64_t> pointers;
+    std::string transfer_engine_addr;
+    uint64_t gc_ttl_ms;
+};
+YLT_REFL(OldOffloadResponse, batch_id, pointers, transfer_engine_addr,
+         gc_ttl_ms);
+
+TEST(OffloadResponseTest, OldAndNewPeersUnderstandEachOther) {
+    auto from_old = struct_pack::deserialize<BatchGetOffloadObjectResponse>(
+        struct_pack::serialize(OldOffloadResponse{7, {1, 2}, "peer", 5000}));
+    ASSERT_TRUE(from_old);
+    EXPECT_EQ(from_old->batch_id, 7u);
+    EXPECT_EQ(from_old->pointers, (std::vector<uint64_t>{1, 2}));
+    EXPECT_EQ(from_old->gc_ttl_ms, 5000u);
+    EXPECT_FALSE(from_old->relayable.value_or(false));
+
+    BatchGetOffloadObjectResponse current(8, {3}, "peer", 6000);
+    current.relayable = true;
+    auto to_old = struct_pack::deserialize<OldOffloadResponse>(
+        struct_pack::serialize(current));
+    ASSERT_TRUE(to_old);
+    EXPECT_EQ(to_old->batch_id, 8u);
+    EXPECT_EQ(to_old->pointers, std::vector<uint64_t>{3});
+    EXPECT_EQ(to_old->transfer_engine_addr, "peer");
+    EXPECT_EQ(to_old->gc_ttl_ms, 6000u);
+    auto to_new = struct_pack::deserialize<BatchGetOffloadObjectResponse>(
+        struct_pack::serialize(current));
+    ASSERT_TRUE(to_new);
+    EXPECT_TRUE(to_new->relayable.value_or(false));
+}
+
 #ifdef USE_URING
 // The GPU registration goes around the io_uring one: pinned before it,
 // unpinned after it is gone.

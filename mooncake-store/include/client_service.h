@@ -189,6 +189,9 @@ class Client {
 
     // Test-only accessor for the wiring above: the initiator this client
     // ended up with (nullptr = NoF unavailable in this process).
+    std::shared_ptr<store::DeviceRelay> GetDeviceRelayForTesting() const {
+        return device_relay_;
+    }
     std::shared_ptr<NVMeoFInitiator> GetNofInitiatorForTesting() const;
 
     /**
@@ -423,7 +426,8 @@ class Client {
         const std::vector<uint64_t>& remote_bases,
         const std::vector<size_t>& remote_sizes,
         const std::vector<std::vector<Slice>>& slices,
-        const std::vector<std::vector<uint64_t>>& src_offsets);
+        const std::vector<std::vector<uint64_t>>& src_offsets,
+        bool relayable = false);
 
     /**
      * @brief Batch ranged write into cached replicas (replication). Fragments
@@ -577,6 +581,20 @@ class Client {
     tl::expected<void, ErrorCode> RegisterLocalMemory(
         void* addr, size_t length, const std::string& location,
         bool remote_accessible = true, bool update_metadata = true);
+
+    /**
+     * @brief Lets peers use host memory of this process through the device
+     * relay, as they do mounted segments. The memory must stay valid until
+     * RemoveRelayRegion returns.
+     * @return false when this client serves no relay.
+     */
+    bool AddRelayRegion(void* base, size_t size);
+
+    /**
+     * @brief Undoes AddRelayRegion. Returns once no relay request uses the
+     * memory and none will.
+     */
+    void RemoveRelayRegion(void* base);
 
     /**
      * @brief Unregisters memory buffer from TransferEngine
@@ -828,7 +846,8 @@ class Client {
         const std::vector<uintptr_t>& pointers,
         const std::unordered_map<std::string, std::vector<Slice>>& batch_slices,
         OffloadBufferAccess buffer_access,
-        TransferIntent intent = TransferIntent::kForegroundGet);
+        TransferIntent intent = TransferIntent::kForegroundGet,
+        bool relayable = false);
 
     /**
      * @brief Notifies the master that offloading of specified objects has
@@ -1299,6 +1318,8 @@ class Client {
     std::unique_ptr<TransferSubmitter> transfer_submitter_;
     // Relays host memory through accelerator memory; null when it is off.
     std::shared_ptr<store::DeviceRelay> device_relay_;
+    // False for a strict relay that did not start: it only refuses.
+    bool device_relay_serves_ = false;
     // NoF initiator injected by RealClient; nullptr when NoF is unavailable.
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;
 

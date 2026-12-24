@@ -2412,6 +2412,171 @@ TEST_F(DeviceRelaySubmitterTest, WithoutStrictTheEngineTakesHostMemory) {
     EXPECT_EQ(requester.relay->stats().refused.total(), 0u);
 }
 
+// Reads of SSD objects from the staging buffer of the client that loaded
+// them. The owner's region stands for that buffer.
+class OffloadRelayTest : public DeviceRelaySubmitterTest {
+   protected:
+    static constexpr auto kAccess = OffloadBufferAccess::kTransferEngine;
+
+    std::optional<TransferFuture> read(
+        const std::vector<uint64_t>& pointers,
+        const std::vector<std::vector<Slice>>& slices, bool relayable) {
+        std::vector<std::string> keys;
+        std::unordered_map<std::string, std::vector<Slice>> objects;
+        for (size_t i = 0; i < slices.size(); ++i) {
+            keys.push_back("key" + std::to_string(i));
+            objects[keys.back()] = slices[i];
+        }
+        return submitter->submit_batch_get_offload_object(
+            owner.name, keys, pointers, objects, kAccess,
+            TransferIntent::kForegroundGet, relayable);
+    }
+
+    static DeviceRelayOptions strict(bool on = true) {
+        DeviceRelayOptions options;
+        options.strict = on;
+        return options;
+    }
+};
+
+TEST_F(OffloadRelayTest, ReadsStagedObjectsAsOneOperation) {
+    startSubmitter(strict());
+    const auto data = pattern(3 * kSlot, 120);
+    std::memcpy(owner.region, data.data(), data.size());
+    std::vector<char> out(data.size(), 0);
+    // Several slots, an empty slice without memory, and an empty object.
+    auto future =
+        read({remote(0), remote(2 * kSlot + 5), remote(0)},
+             {{{out.data(), 100}, {nullptr, 0}, {out.data() + 100, 2 * kSlot}},
+              {{out.data() + 2 * kSlot + 105, 3000}},
+              {}},
+             true);
+    ASSERT_TRUE(future);
+    EXPECT_EQ(future->strategy(), TransferStrategy::DEVICE_RELAY);
+    ASSERT_EQ(future->get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(out.data(), data.data(), 2 * kSlot + 100), 0);
+    EXPECT_EQ(std::memcmp(out.data() + 2 * kSlot + 105,
+                          data.data() + 2 * kSlot + 5, 3000),
+              0);
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.relayed_ops, 1u);
+    EXPECT_EQ(stats.relayed_bytes, 2 * kSlot + 3100);
+    EXPECT_EQ(stats.refused.total(), 0u);
+}
+
+// An owner that does not relay its staging is not asked to: a refusal would
+// set its relay aside, and with it the way to its DRAM.
+TEST_F(OffloadRelayTest, OwnerThatDoesNotRelayKeepsItsDramReachable) {
+    startSubmitter(strict());
+    const auto data = pattern(4096, 121);
+    std::memcpy(owner.region, data.data(), data.size());
+    std::vector<char> out(data.size(), 0);
+    auto refused = read({remote(0)}, {{{out.data(), out.size()}}}, false);
+    ASSERT_TRUE(refused);
+    EXPECT_EQ(refused->get(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(out, std::vector<char>(out.size(), 0));
+    EXPECT_EQ(owner.relay->stats().rejected_requests, 0u);
+
+    std::vector<Slice> slices{{out.data(), out.size()}};
+    auto dram = submitter->submit(replica(0, out.size()), slices,
+                                  TransferRequest::READ);
+    ASSERT_TRUE(dram);
+    EXPECT_EQ(dram->get(), ErrorCode::OK);
+    EXPECT_EQ(out, data);
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 1u);
+}
+
+TEST_F(OffloadRelayTest, WithoutStrictTheEngineTakesWhatIsNotRelayed) {
+    startSubmitter();
+    const auto data = pattern(4096, 122);
+    std::memcpy(owner.region, data.data(), data.size());
+    std::vector<char> out(data.size(), 0);
+    auto future = read({remote(0)}, {{{out.data(), out.size()}}}, false);
+    ASSERT_TRUE(future);
+    EXPECT_EQ(future->strategy(), TransferStrategy::TRANSFER_ENGINE);
+    EXPECT_EQ(future->get(), ErrorCode::OK);
+    EXPECT_EQ(out, data);
+
+    // The relay gives up: redone on the engine.
+    owner.relay->removeRegion(owner.region);
+    std::fill(out.begin(), out.end(), 0);
+    auto redone = read({remote(0)}, {{{out.data(), out.size()}}}, true);
+    ASSERT_TRUE(redone);
+    EXPECT_EQ(redone->strategy(), TransferStrategy::DEVICE_RELAY);
+    EXPECT_EQ(redone->get(), ErrorCode::OK);
+    EXPECT_EQ(out, data);
+    EXPECT_EQ(requester.relay->stats().fallback_ops, 1u);
+    // The peer is set aside now: straight to the engine.
+    auto direct = read({remote(0)}, {{{out.data(), out.size()}}}, true);
+    ASSERT_TRUE(direct);
+    EXPECT_EQ(direct->strategy(), TransferStrategy::TRANSFER_ENGINE);
+    EXPECT_EQ(direct->get(), ErrorCode::OK);
+}
+
+TEST_F(OffloadRelayTest, StrictFailureStaysOffTheEngine) {
+    startSubmitter(strict());
+    std::memset(owner.region, 1, 4096);
+    owner.relay->removeRegion(owner.region);
+    std::vector<char> out(4096, 0);
+    for (int i = 0; i < 2; ++i) {  // failed by the owner, then set aside
+        auto future = read({remote(0)}, {{{out.data(), out.size()}}}, true);
+        ASSERT_TRUE(future);
+        EXPECT_EQ(future->get(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    EXPECT_EQ(out, std::vector<char>(4096, 0));
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.refused.relay_failed, 1u);
+    EXPECT_EQ(stats.refused.peer_suspended, 1u);
+    EXPECT_EQ(stats.fallback_ops, 0u);
+}
+
+TEST_F(OffloadRelayTest, BadRangesFailBeforeAnythingMoves) {
+    startSubmitter(strict());
+    std::memset(owner.region, 1, 4096);
+    std::vector<char> out(4096, 0);
+    EXPECT_FALSE(read({remote(0), UINT64_MAX - 7},
+                      {{{out.data(), 64}}, {{out.data() + 64, 64}}}, true));
+    EXPECT_FALSE(read({remote(0), remote(0)},
+                      {{{out.data(), 64}}, {{nullptr, 64}}}, true));
+    EXPECT_EQ(out, std::vector<char>(4096, 0));
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 0u);
+}
+
+TEST_F(OffloadRelayTest, ReadsScatteredRanges) {
+    startSubmitter(strict());
+    const auto data = pattern(kSlot, 123);
+    std::memcpy(owner.region, data.data(), data.size());
+    std::vector<char> out(1000, 0);
+    const std::vector<size_t> local{0, 500}, from{4000, 7}, lengths{300, 200};
+    TransferEngine::ScatterTransferRange range{
+        .opcode = TransferRequest::READ,
+        .remote_segment = owner.name,
+        .remote_base_offset = remote(100),
+        .remote_size = 5000,
+        .local_buffer = out.data(),
+        .local_capacity = out.size(),
+        .local_offsets = local,
+        .remote_offsets = from,
+        .lengths = lengths,
+        .on_fragment_complete = {},
+    };
+    auto future = submitter->submitOffloadRanges(owner.name, {range});
+    ASSERT_TRUE(future);
+    ASSERT_EQ(future->get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(out.data(), data.data() + 4100, 300), 0);
+    EXPECT_EQ(std::memcmp(out.data() + 500, data.data() + 107, 200), 0);
+    EXPECT_EQ(std::vector<char>(out.begin() + 300, out.begin() + 500),
+              std::vector<char>(200, 0));
+
+    // Past the object, although inside the region.
+    range.remote_size = 4299;
+    EXPECT_FALSE(submitter->submitOffloadRanges(owner.name, {range}));
+    range.remote_size = 5000;
+    range.local_capacity = 699;
+    EXPECT_FALSE(submitter->submitOffloadRanges(owner.name, {range}));
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 1u);
+}
+
 TEST(DeviceRelayConfigTest, ReadsTheEnvironment) {
     for (const char* name :
          {"MC_STORE_DEVICE_RELAY_SIZE_MB", "MC_STORE_DEVICE_RELAY_SLOT_MB",

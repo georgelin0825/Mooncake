@@ -942,6 +942,182 @@ TEST_F(RealClientTest, LocalDiskReadWaitsForOwnerStaging) {
     EXPECT_EQ(reader->tearDownAll(), 0);
 }
 
+// An owner and a reader on one host, both with a strict relay that stages in
+// host memory, and objects on the owner's SSD only. Strict: what the relay does
+// not carry fails.
+class OffloadRelayE2eTest : public RealClientTest {
+   protected:
+    static constexpr int kLeaseMs = 1000;
+    static constexpr int kRelayPort = 17841;
+    const std::string owner_ = "localhost:17834";
+    std::vector<std::string> keys_{"relay_0", "relay_1", "relay_2"};
+    std::vector<std::string> values_{MakeValue(1, 300 * 1024),
+                                     MakeValue(2, 3 * 1024 * 1024 + 11),
+                                     MakeValue(3, 4096)};
+    std::shared_ptr<RealClient> reader_;
+    std::vector<std::unique_ptr<ScopedEnvVar>> env_;
+
+    void SetEnv(const char* name, const std::string& value) {
+        env_.push_back(std::make_unique<ScopedEnvVar>(name, value.c_str()));
+    }
+
+    void Start(bool owner_relays, bool reader_relays,
+               const char* staging_ttl_ms = "40000") {
+        SetEnv("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1");
+        SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+               "bucket_storage_backend");
+        SetEnv("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "1");
+        SetEnv("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES", "16777216");
+        SetEnv("MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS", staging_ttl_ms);
+        SetEnv("MC_STORE_DEVICE_RELAY_SIZE_MB", "16");
+        SetEnv("MC_STORE_DEVICE_RELAY_SLOT_MB", "1");
+        SetEnv("MC_STORE_DEVICE_RELAY_SAME_HOST", "1");
+        SetEnv("MC_STORE_DEVICE_RELAY_STRICT", "1");
+        SetEnv("MC_STORE_DEVICE_RELAY_HOST_STAGING", "1");
+        SetEnv("MC_STORE_DEVICE_RELAY_PORT", std::to_string(kRelayPort));
+        SetEnv("MOONCAKE_OFFLOAD_RELAY", owner_relays ? "1" : "0");
+        char path[] = "/tmp/mooncake_ssd_relay_XXXXXX";
+        ASSERT_NE(mkdtemp(path), nullptr);
+        ssd_path_ = path;
+        ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                      .set_enable_offload(true)
+                                      .set_default_kv_lease_ttl(kLeaseMs)
+                                      .build()));
+        master_address_ = master_.master_address();
+        ASSERT_EQ(
+            py_client_->setup_real(owner_, "P2PHANDSHAKE", 64 * 1024 * 1024,
+                                   16 * 1024 * 1024, "tcp", "", master_address_,
+                                   nullptr, "", true, ssd_path_),
+            0);
+        SetEnv("MC_STORE_DEVICE_RELAY_PORT", "0");
+        SetEnv("MC_STORE_DEVICE_RELAY_PEERS",
+               py_client_->client_->GetSegmentEndpoint() +
+                   "=127.0.0.1:" + std::to_string(kRelayPort));
+        SetEnv("MOONCAKE_OFFLOAD_RELAY", reader_relays ? "1" : "0");
+        reader_ = RealClient::create();
+        ASSERT_EQ(
+            reader_->setup_real("localhost:17835", "P2PHANDSHAKE", 0,
+                                16 * 1024 * 1024, "tcp", "", master_address_),
+            0);
+        ASSERT_TRUE(PutDiskOnly(*py_client_, owner_, keys_, values_, kLeaseMs));
+    }
+
+    void TearDown() override {
+        if (reader_) EXPECT_EQ(reader_->tearDownAll(), 0);
+        reader_.reset();
+        RealClientTest::TearDown();
+        while (!env_.empty()) env_.pop_back();
+    }
+
+    static store::DeviceRelayStats Relay(RealClient& client) {
+        return client.client_->GetDeviceRelayForTesting()->stats();
+    }
+
+    // Objects of the owner's DRAM still get through its relay.
+    void ExpectDramReachable() {
+        const std::string value = MakeValue(9, 100000);
+        ReplicateConfig config;
+        config.preferred_segment = owner_;
+        ASSERT_EQ(
+            py_client_->put("relay_dram", std::span<const char>(value), config),
+            0);
+        const auto got = reader_->get_buffer("relay_dram");
+        ASSERT_NE(got, nullptr);
+        EXPECT_EQ(
+            std::string(static_cast<const char*>(got->ptr()), got->size()),
+            value);
+    }
+};
+
+TEST_F(OffloadRelayE2eTest, ReadsSsdObjectsThroughTheRelay) {
+    ASSERT_NO_FATAL_FAILURE(Start(true, true));
+    BatchDestinations dst(values_);
+    ASSERT_EQ(reader_->register_buffer(dst.bytes.data(), dst.bytes.size()), 0);
+    std::vector<int64_t> sizes;
+    std::vector<int> split_sizes;
+    int64_t total = 0;
+    for (const auto& value : values_) {
+        sizes.push_back(value.size());
+        split_sizes.push_back(value.size());
+        total += value.size();
+    }
+
+    EXPECT_EQ(reader_->batch_get_into(keys_, dst.buffers, dst.sizes), sizes);
+    for (size_t i = 0; i < keys_.size(); ++i) EXPECT_EQ(dst.Of(i), values_[i]);
+    EXPECT_EQ(Relay(*reader_).relayed_ops, 1u);
+    EXPECT_EQ(Relay(*reader_).relayed_bytes, static_cast<uint64_t>(total));
+
+    dst.Reset();
+    EXPECT_EQ(reader_->batch_get_into_multi_buffers(keys_, dst.split_buffers,
+                                                    dst.split_sizes, false),
+              split_sizes);
+    for (size_t i = 0; i < keys_.size(); ++i) EXPECT_EQ(dst.Of(i), values_[i]);
+    EXPECT_EQ(Relay(*reader_).relayed_ops, 2u);
+
+    const auto got = reader_->get_buffer(keys_[1]);
+    ASSERT_NE(got, nullptr);
+    EXPECT_EQ(std::string(static_cast<const char*>(got->ptr()), got->size()),
+              values_[1]);
+    EXPECT_EQ(Relay(*reader_).relayed_ops, 3u);
+
+    // Ranges of a session, which take another path to the transfer engine.
+    dst.Reset();
+    const std::vector<std::string> session{keys_[0], keys_[1]};
+    ASSERT_EQ(reader_->batch_get_session_start(session),
+              std::vector<int>(2, 0));
+    EXPECT_EQ(reader_->batch_get_into_multi_buffer_ranges(
+                  session, {{dst.buffers[0]}, {dst.buffers[1]}},
+                  {{1000}, {2000}}, {{77}, {2 * 1024 * 1024}}),
+              (std::vector<int>{1000, 2000}));
+    EXPECT_EQ(reader_->batch_get_session_end(session), 0);
+    EXPECT_EQ(dst.Of(0).substr(0, 1000), values_[0].substr(77, 1000));
+    EXPECT_EQ(dst.Of(1).substr(0, 2000),
+              values_[1].substr(2 * 1024 * 1024, 2000));
+    EXPECT_EQ(Relay(*reader_).relayed_ops, 4u);
+
+    EXPECT_EQ(Relay(*reader_).refused.total(), 0u);
+    EXPECT_EQ(Relay(*py_client_).rejected_requests, 0u);
+}
+
+// Either side without the switch: refused as before, and nothing is sent that
+// would cost the reader the owner's DRAM.
+TEST_F(OffloadRelayE2eTest, OwnerWithoutTheSwitch) {
+    ASSERT_NO_FATAL_FAILURE(Start(false, true));
+    BatchDestinations dst(values_);
+    ASSERT_EQ(reader_->register_buffer(dst.bytes.data(), dst.bytes.size()), 0);
+    EXPECT_EQ(
+        reader_->batch_get_into(keys_, dst.buffers, dst.sizes),
+        std::vector<int64_t>(3, toInt(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE)));
+    EXPECT_EQ(dst.bytes, std::string(dst.bytes.size(), 'Z'));
+    EXPECT_EQ(Relay(*py_client_).rejected_requests, 0u);
+    ExpectDramReachable();
+}
+
+TEST_F(OffloadRelayE2eTest, ReaderWithoutTheSwitch) {
+    ASSERT_NO_FATAL_FAILURE(Start(true, false));
+    BatchDestinations dst(values_);
+    ASSERT_EQ(reader_->register_buffer(dst.bytes.data(), dst.bytes.size()), 0);
+    EXPECT_EQ(
+        reader_->batch_get_into(keys_, dst.buffers, dst.sizes),
+        std::vector<int64_t>(3, toInt(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE)));
+    EXPECT_EQ(Relay(*reader_).relayed_ops, 0u);
+    ExpectDramReachable();
+}
+
+// The relay finishes, but only after the owner may have reused the staging:
+// the data must not be handed out.
+TEST_F(OffloadRelayE2eTest, DropsWhatOutlivedTheStagingLease) {
+    ASSERT_NO_FATAL_FAILURE(Start(true, true, "1"));
+    BatchDestinations dst(values_);
+    ASSERT_EQ(reader_->register_buffer(dst.bytes.data(), dst.bytes.size()), 0);
+    // The lease is 1 ms and reading 3 MiB takes longer.
+    void* const big = dst.buffers[1];
+    EXPECT_EQ(reader_->batch_get_into({keys_[1]}, {big}, {values_[1].size()}),
+              std::vector<int64_t>{toInt(ErrorCode::OBJECT_HAS_LEASE)});
+    EXPECT_GE(Relay(*reader_).relayed_ops, 1u);
+    ExpectDramReachable();
+}
+
 // A chunk the owner cannot stage, through every batch path with a real
 // owner: the chunk before it keeps its data, the chunk after it is not sent,
 // and batch_get_buffer heals the failed and unsent keys by rereading them one

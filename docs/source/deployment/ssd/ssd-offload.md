@@ -228,6 +228,7 @@ Caveats:
 | `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` | `1342177280` (1.25 GB) | Client-side staging buffer size |
 | `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` | unset (off) | Set `1` to allocate the staging buffer from HugeTLB pages. Requires `MC_STORE_USE_HUGEPAGE`; the page size is `MC_STORE_HUGEPAGE_SIZE`. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`). See below |
 | `MOONCAKE_OFFLOAD_PIN_STAGING` | unset (off) | Set `1` to register the staging buffer with the GPU runtime once, at startup, so that copies between it and GPU memory run as DMA. Same values as the switch above. See below |
+| `MOONCAKE_OFFLOAD_RELAY` | unset (off) | Set `1` on the owner and on the readers to read SSD objects through the device relay. Same values as the switch above. See {ref}`Reading through the device relay <ssd-offload-relay>` |
 | `MOONCAKE_OFFLOAD_STAGING_WAIT_MS` | `0` (off) | How long a read waits for space in the staging buffer before it fails with `BUFFER_OVERFLOW`. Capped at half of `MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS`. See {ref}`Waiting for staging space <ssd-offload-staging-wait>` |
 | `MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES` | `0` | Size of the additional preallocated pinned-host arena for same-process SSD-to-GPU restores and DFS ranged-session reads into device memory. See the constraints below |
 | `MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT` | `20000` | Max keys processed per iteration when scanning existing SSD metadata on startup |
@@ -266,6 +267,17 @@ With `MOONCAKE_OFFLOAD_PIN_STAGING=1` the staging buffer itself is pinned host m
 - With `MC_STORE_MEMCPY=1`, a restore into GPU memory from an SSD replica of the same process copies straight from the staging buffer, as with the pinned restore arena above but without a second buffer, and with io_uring too. Remote readers fetch from the same buffer as before.
 - Get Sessions do not take their staging from it. They still need `MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES` for pinned staging, because a session may keep its staging for long and SSD reads need the space back.
 - Protocols that allocate the staging buffer themselves (`ascend`, `ubshmem`, `sunrise_link`) ignore the switch with a warning.
+
+(ssd-offload-relay)=
+### Reading through the device relay
+
+The device relay (`MC_STORE_DEVICE_RELAY_*`) carries host memory between clients over the link between their accelerators. By default it serves mounted segments only: SSD objects are staged in the owner's staging buffer, which the relay does not know, so reading them from another client uses the transfer engine, or fails with `UNAVAILABLE_IN_CURRENT_MODE` when `MC_STORE_DEVICE_RELAY_STRICT` is set. With `MOONCAKE_OFFLOAD_RELAY=1` those reads go through the relay too:
+
+- Set it on both sides. The owner serves its staging buffer through its relay and says so in each reply; a reader uses the relay only then. With either side unset, or an owner of an older version, reads behave as before.
+- The owner needs a running relay (`MC_STORE_DEVICE_RELAY_SIZE_MB`); otherwise startup logs a warning and the switch has no effect. A reader in another process on the same host also needs `MC_STORE_DEVICE_RELAY_SAME_HOST=1`.
+- Set `MOONCAKE_OFFLOAD_PIN_STAGING=1` on the owner as well. Copies from a pageable buffer are expected to be much slower; startup logs a warning.
+- A read that takes longer than `MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS`, from the request to the end of the transfer, is dropped with `OBJECT_HAS_LEASE`, because the owner may have reused the staging meanwhile. The reader logs how many were dropped.
+- SSD reads and DRAM reads share the relay's slots and its verdict on a peer: after a failed request of either kind, the reader leaves that peer's relay alone for 30 seconds.
 
 (ssd-offload-staging-wait)=
 ### Waiting for staging space

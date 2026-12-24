@@ -20,6 +20,8 @@ struct FileStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE);
     // Opt-in GPU host registration of the staging buffer. Same values.
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_PIN_STAGING);
+    // Opt-in relay of SSD reads through accelerator memory. Same values.
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_RELAY);
     // How long a read waits for staging space, in ms; 0 fails it at once.
     MC_DEFINE_ENV_VAR(uint64_t, MOONCAKE_OFFLOAD_STAGING_WAIT_MS);
     MC_DEFINE_ENV_VAR(int64_t, MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES);

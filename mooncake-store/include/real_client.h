@@ -1086,6 +1086,10 @@ class RealClient : public PyClient {
     OffloadReadChunkConfig offload_read_chunk_config_ =
         OffloadReadChunkConfig::FromEnvironment();
 
+    // Read objects on other clients' SSDs through the device relay where the
+    // owner offers it (MOONCAKE_OFFLOAD_RELAY).
+    bool offload_relay_reads_ = FileStorageConfig::RelayReadsFromEnvironment();
+
     // Owner restore for LOCAL_DISK: RPC batch_get_offload_object or
     // BatchGetLocal. Callers copy out of the restored arena (sequential
     // BatchGetOffloadObject or session BatchTransferReadOffloadRanges) while

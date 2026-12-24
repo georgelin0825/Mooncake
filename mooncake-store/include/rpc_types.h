@@ -363,6 +363,10 @@ struct BatchGetOffloadObjectResponse {
     std::vector<uint64_t> pointers;
     std::string transfer_engine_addr;
     uint64_t gc_ttl_ms;
+    // Whether the owner serves `pointers` through its device relay. A reader
+    // must not try otherwise: the refusal would set the owner's relay aside
+    // for its DRAM as well. Absent from owners that do not know the field.
+    struct_pack::compatible<bool, 1> relayable;
 
     BatchGetOffloadObjectResponse() : batch_id(0), gc_ttl_ms(0) {}
     BatchGetOffloadObjectResponse(uint64_t batch_id_param,
@@ -375,7 +379,7 @@ struct BatchGetOffloadObjectResponse {
           gc_ttl_ms(gc_ttl_ms_param) {}
 };
 YLT_REFL(BatchGetOffloadObjectResponse, batch_id, pointers,
-         transfer_engine_addr, gc_ttl_ms);
+         transfer_engine_addr, gc_ttl_ms, relayable);
 
 // Verify request on the offload RPC server. Offload files are written under
 // the object's recorded tenant, which is not necessarily the owning client's

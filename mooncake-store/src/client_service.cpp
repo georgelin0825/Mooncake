@@ -1334,7 +1334,18 @@ void Client::InitDeviceRelay() {
                      "through it or not at all";
     }
     device_relay_ = relay;
+    device_relay_serves_ = started;
     transfer_submitter_->setDeviceRelay(std::move(relay));
+}
+
+bool Client::AddRelayRegion(void* base, size_t size) {
+    if (!device_relay_ || !device_relay_serves_) return false;
+    device_relay_->addRegion(base, size);
+    return true;
+}
+
+void Client::RemoveRelayRegion(void* base) {
+    if (device_relay_) device_relay_->removeRegion(base);
 }
 
 void Client::SetDefaultNofInitiatorFactoryForTesting(
@@ -5035,10 +5046,10 @@ tl::expected<void, ErrorCode> Client::BatchGetOffloadObject(
     const std::vector<std::string>& keys,
     const std::vector<uintptr_t>& pointers,
     const std::unordered_map<std::string, std::vector<Slice>>& batch_slices,
-    OffloadBufferAccess buffer_access, TransferIntent intent) {
+    OffloadBufferAccess buffer_access, TransferIntent intent, bool relayable) {
     auto future = transfer_submitter_->submit_batch_get_offload_object(
         transfer_engine_addr, keys, pointers, batch_slices, buffer_access,
-        intent);
+        intent, relayable);
     if (!future) {
         LOG(ERROR) << "Failed to submit transfer operation";
         return tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
@@ -5702,7 +5713,7 @@ Client::BatchTransferReadOffloadRanges(
     const std::vector<uint64_t>& remote_bases,
     const std::vector<size_t>& remote_sizes,
     const std::vector<std::vector<Slice>>& slices,
-    const std::vector<std::vector<uint64_t>>& src_offsets) {
+    const std::vector<std::vector<uint64_t>>& src_offsets, bool relayable) {
     std::vector<tl::expected<int64_t, ErrorCode>> results(
         remote_bases.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     if (remote_bases.size() != remote_sizes.size() ||
@@ -5742,6 +5753,21 @@ Client::BatchTransferReadOffloadRanges(
 
     if (builder.empty()) {
         return results;
+    }
+
+    if (relayable && transfer_submitter_) {
+        if (auto relayed = transfer_submitter_->submitOffloadRanges(
+                transfer_engine_addr, builder.ranges())) {
+            // One operation: it moved all fragments or failed as a whole.
+            const auto error = relayed->get();
+            if (error != ErrorCode::OK) {
+                LOG(ERROR) << "Relayed offload range read failed: " << error;
+                for (auto& result : results) {
+                    if (result.has_value()) result = tl::unexpected(error);
+                }
+            }
+            return results;
+        }
     }
 
     auto operation = SubmitScatterNative(builder.ranges());
