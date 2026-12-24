@@ -116,6 +116,13 @@ class DeviceRelayStaging {
         const std::vector<CopyPiece>& pieces) {
         return copyBatch(pieces);
     }
+    // The owner RPC has completed source-slot production. Caller destinations
+    // have no prior access in flight and remain exclusively held through
+    // completion. Only staged requester READ copy-out may use this contract.
+    virtual bool copyOutBatchToReadyDestination(
+        const std::vector<CopyPiece>& pieces) {
+        return copyBatch(pieces);
+    }
 };
 
 // `bytes` of device memory on each of `devices`, or on every device the
@@ -366,6 +373,12 @@ class DeviceRelay {
     std::shared_ptr<OperationState> submit(
         std::vector<DeviceRelayTransfer> transfers,
         TransferRequest::OpCode opcode, Fallback fallback, bool source_ready);
+    // destination_ready affects only staged requester READ copy-out after a
+    // successful owner reply. Direct copies and fallback keep their ordering.
+    std::shared_ptr<OperationState> submit(
+        std::vector<DeviceRelayTransfer> transfers,
+        TransferRequest::OpCode opcode, Fallback fallback, bool source_ready,
+        bool destination_ready);
 
     DeviceRelayStats stats() const;
 

@@ -1999,7 +1999,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     const std::vector<std::string>& object_keys,
     const std::vector<QueryResult>& query_results,
     std::unordered_map<std::string, std::vector<Slice>>& slices,
-    bool group_by_target) {
+    bool group_by_target, bool destination_ready) {
     transfer_trace::BatchGetScope transfer_trace_scope;
     if (!transfer_submitter_) {
         LOG(ERROR) << "TransferSubmitter not initialized";
@@ -2137,7 +2137,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         } else {
             future = transfer_submitter_->submit(
                 replica, slices_it->second, TransferRequest::READ,
-                TransferIntent::kForegroundGet);
+                TransferIntent::kForegroundGet, false, destination_ready);
         }
         if (!future) {
             // Release cache block if submit failed
@@ -2160,7 +2160,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     for (auto& [endpoint, group] : target_groups) {
         auto future = transfer_submitter_->submit_batch(
             group.replicas, group.slices, TransferRequest::READ,
-            TransferIntent::kForegroundGet);
+            TransferIntent::kForegroundGet, false, destination_ready);
         for (size_t j = 0; j < group.indexes.size(); ++j) {
             const size_t index = group.indexes[j];
             const auto& key = object_keys[index];

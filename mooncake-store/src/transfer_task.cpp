@@ -1336,7 +1336,8 @@ std::optional<TransferFuture> TransferSubmitter::submit(
 
 std::optional<TransferFuture> TransferSubmitter::submit(
     const Replica::Descriptor& replica, std::vector<Slice>& slices,
-    TransferRequest::OpCode op_code, TransferIntent intent, bool source_ready) {
+    TransferRequest::OpCode op_code, TransferIntent intent, bool source_ready,
+    bool destination_ready) {
     transfer_trace::Scope trace(replica.is_memory_replica(),
                                 op_code == TransferRequest::READ,
                                 static_cast<int>(intent));
@@ -1352,7 +1353,8 @@ std::optional<TransferFuture> TransferSubmitter::submit(
         }
 
         if (op_code == TransferRequest::READ) {
-            future = submitMemoryReadOperation(handle, slices, 0, intent);
+            future = submitMemoryReadOperation(handle, slices, 0, intent,
+                                               destination_ready);
         } else {
             TransferStrategy strategy = selectStrategy(handle, slices);
 
@@ -1396,17 +1398,19 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
 std::optional<TransferFuture> TransferSubmitter::submit_batch(
     const std::vector<Replica::Descriptor>& replicas,
     std::vector<std::vector<Slice>>& all_slices,
-    TransferRequest::OpCode op_code, TransferIntent intent, bool source_ready) {
+    TransferRequest::OpCode op_code, TransferIntent intent, bool source_ready,
+    bool destination_ready) {
     return submitBatch(replicas, all_slices, op_code, intent, nullptr,
-                       source_ready && op_code == TransferRequest::WRITE);
+                       source_ready && op_code == TransferRequest::WRITE,
+                       destination_ready && op_code == TransferRequest::READ);
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitBatch(
     const std::vector<Replica::Descriptor>& replicas,
     std::vector<std::vector<Slice>>& all_slices,
     TransferRequest::OpCode op_code, TransferIntent intent,
-    const std::vector<store::DeviceRelayRoute>* known_routes,
-    bool source_ready) {
+    const std::vector<store::DeviceRelayRoute>* known_routes, bool source_ready,
+    bool destination_ready) {
     transfer_trace::Scope trace(true, op_code == TransferRequest::READ,
                                 static_cast<int>(intent));
     if (transfer_trace::current) {
@@ -1481,7 +1485,7 @@ std::optional<TransferFuture> TransferSubmitter::submitBatch(
             std::adjacent_find(paths.begin(), paths.end(),
                                std::not_equal_to<>()) != paths.end())
             return submitBatchByPath(replicas, all_slices, paths, op_code,
-                                     intent, source_ready);
+                                     intent, source_ready, destination_ready);
     }
 
     if (!use_local_memcpy && device_relay_) {
@@ -1494,8 +1498,8 @@ std::optional<TransferFuture> TransferSubmitter::submitBatch(
         }
         if (auto relayed = submitDeviceRelay(
                 parts, op_code, intent,
-                routes.size() == parts.size() ? &routes : nullptr,
-                source_ready)) {
+                routes.size() == parts.size() ? &routes : nullptr, source_ready,
+                destination_ready)) {
             for (auto& slices : all_slices)
                 updateTransferMetrics(slices, op_code);
             return relayed;
@@ -2095,7 +2099,8 @@ std::optional<TransferFuture> TransferSubmitter::submitOffloadRelay(
     // A redo on the engine reads the same staging: the reader checks its
     // lease on it after the transfer, whichever way it went.
     return submitRelayTransfers(endpoint, transfers, TransferRequest::READ,
-                                intent, /*source_ready=*/false);
+                                intent, /*source_ready=*/false,
+                                /*destination_ready=*/false);
 }
 
 void TransferSubmitter::appendMemcpyOperations(
@@ -2223,7 +2228,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
 std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
     const TransferRequest::OpCode op_code, uint64_t src_offset,
-    TransferIntent intent, bool source_ready) {
+    TransferIntent intent, bool source_ready, bool destination_ready) {
     transfer_trace::SetPath("TRANSFER_ENGINE");
     if (handle.transport_endpoint_.empty()) {
         LOG(ERROR) << "Transport endpoint is empty for handle with address "
@@ -2231,9 +2236,9 @@ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
         return std::nullopt;
     }
     if (device_relay_) {
-        if (auto relayed =
-                submitDeviceRelay({{&handle, &slices, src_offset}}, op_code,
-                                  intent, nullptr, source_ready))
+        if (auto relayed = submitDeviceRelay({{&handle, &slices, src_offset}},
+                                             op_code, intent, nullptr,
+                                             source_ready, destination_ready))
             return relayed;
     }
     transfer_trace::SetPath("TRANSFER_ENGINE");
@@ -2419,7 +2424,7 @@ std::optional<TransferFuture> TransferSubmitter::submitBatchByPath(
     const std::vector<Replica::Descriptor>& replicas,
     const std::vector<std::vector<Slice>>& all_slices,
     const std::vector<BatchPath>& paths, TransferRequest::OpCode op_code,
-    TransferIntent intent, bool source_ready) {
+    TransferIntent intent, bool source_ready, bool destination_ready) {
     transfer_trace::SetPath("SPLIT");
     std::vector<TransferFuture> parts;
     for (const BatchPath path : {BatchPath::kLocalMemcpy,
@@ -2440,8 +2445,9 @@ std::optional<TransferFuture> TransferSubmitter::submitBatchByPath(
                 part.size(), path == BatchPath::kDeviceRelay
                                  ? store::DeviceRelayRoute::kRelay
                                  : store::DeviceRelayRoute::kEngine);
-            auto future = submitBatch(part, part_slices, op_code, intent,
-                                      &part_routes, source_ready);
+            auto future =
+                submitBatch(part, part_slices, op_code, intent, &part_routes,
+                            source_ready, destination_ready);
             if (!future) {
                 // Earlier children may still access caller buffers. Drain
                 // them before reporting a partial submission failure.
@@ -2508,7 +2514,7 @@ std::optional<TransferFuture> TransferSubmitter::submitBatchByPath(
 std::optional<TransferFuture> TransferSubmitter::submitDeviceRelay(
     const std::vector<DeviceRelayPart>& parts, TransferRequest::OpCode op_code,
     TransferIntent intent, const std::vector<store::DeviceRelayRoute>* routes,
-    bool source_ready) {
+    bool source_ready, bool destination_ready) {
     if (tent_engine_ || parts.empty() || !device_relay_) return std::nullopt;
 
     // All of it or none: a relayed transfer is redone as a whole. A part
@@ -2549,13 +2555,14 @@ std::optional<TransferFuture> TransferSubmitter::submitDeviceRelay(
 
     return submitRelayTransfers(parts.front().handle->transport_endpoint_,
                                 std::move(transfers), op_code, intent,
-                                source_ready);
+                                source_ready, destination_ready);
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitRelayTransfers(
     const std::string& endpoint,
     std::vector<store::DeviceRelayTransfer> transfers,
-    TransferRequest::OpCode op_code, TransferIntent intent, bool source_ready) {
+    TransferRequest::OpCode op_code, TransferIntent intent, bool source_ready,
+    bool destination_ready) {
     transfer_trace::SetPath("DEVICE_RELAY");
     const auto trace = transfer_trace::current;
     auto fallback = [this, transfers, op_code, intent, trace]() -> ErrorCode {
@@ -2581,7 +2588,8 @@ std::optional<TransferFuture> TransferSubmitter::submitRelayTransfers(
     };
     auto state = device_relay_->submit(
         std::move(transfers), op_code, std::move(fallback),
-        source_ready && op_code == TransferRequest::WRITE);
+        source_ready && op_code == TransferRequest::WRITE,
+        destination_ready && op_code == TransferRequest::READ);
     if (!state) {
         // The relay creates its state before checking whether its queue
         // stopped. No worker owns that rejected state. Strict mode must also
@@ -2597,7 +2605,7 @@ std::optional<TransferFuture> TransferSubmitter::submitRelayTransfers(
 
 std::optional<TransferFuture> TransferSubmitter::submitMemoryReadOperation(
     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
-    uint64_t src_offset, TransferIntent intent) {
+    uint64_t src_offset, TransferIntent intent, bool destination_ready) {
     TransferStrategy strategy = selectStrategy(handle, slices);
 
     if (strategy == TransferStrategy::LOCAL_MEMCPY) {
@@ -2605,8 +2613,9 @@ std::optional<TransferFuture> TransferSubmitter::submitMemoryReadOperation(
                                      src_offset);
     }
     if (strategy == TransferStrategy::TRANSFER_ENGINE) {
-        return submitTransferEngineOperation(
-            handle, slices, TransferRequest::READ, src_offset, intent);
+        return submitTransferEngineOperation(handle, slices,
+                                             TransferRequest::READ, src_offset,
+                                             intent, false, destination_ready);
     }
 
     LOG(ERROR) << "Read only supports LOCAL_MEMCPY or TRANSFER_ENGINE, got: "
