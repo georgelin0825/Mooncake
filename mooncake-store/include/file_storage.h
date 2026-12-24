@@ -236,6 +236,9 @@ class FileStorage {
     // The staging buffer is a region of the client's relay. Requests of peers
     // read it then, until Shutdown removes it.
     std::atomic<bool> staging_relayable_{false};
+    bool uring_refused_ = false;
+    // With config_.strict: an error if something asked for is not in effect.
+    tl::expected<void, ErrorCode> CheckStrict() const;
     ErrorCode shutdown_error_ = ErrorCode::OK;
     friend class FileStoragePromotionTest;
     // TEST_F bodies are generated subclasses and do not inherit the fixture's

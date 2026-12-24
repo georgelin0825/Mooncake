@@ -5,6 +5,7 @@
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
+#include <sys/vfs.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -2995,6 +2996,19 @@ TEST_F(FileStorageTest, UringUnavailableFallsBackToPosixBucket) {
     RunUringFallbackScenario(StorageBackendType::kBucket);
 }
 
+TEST_F(FileStorageTest, StrictRefusesToStartWithoutUring) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 1024 * 1024;
+    config.use_uring = true;
+    config.strict = true;
+    auto storage = MakePinnedStorage(config, nullptr, "localhost:9003",
+                                     [] { return false; });
+    const auto started = storage->Init();
+    ASSERT_FALSE(started);
+    EXPECT_EQ(started.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+}
+
 TEST_F(FileStorageTest, UringUnavailableFallsBackToPosixFilePerKey) {
     RunUringFallbackScenario(StorageBackendType::kFilePerKey);
 }
@@ -3198,6 +3212,16 @@ TEST_F(FileStorageTest, PinStagingFailuresKeepTheMemoryUsable) {
     }
     EXPECT_EQ(FakePins::unpins, 0);
 
+    // The same with strict: no start.
+    config.strict = true;
+    {
+        auto storage = MakePinnedStorage(config);
+        const auto started = storage->Init();
+        ASSERT_FALSE(started);
+        EXPECT_EQ(started.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    config.strict = false;
+
     // Refused at the end: a GPU may still map the memory, so it is leaked.
     FakePins::allow_pin = true;
     FakePins::allow_unpin = false;
@@ -3368,6 +3392,47 @@ TEST_F(FileStorageTest, RelaySwitchWithoutARelay) {
     auto storage = MakePinnedStorage(config, *client, endpoint);
     ASSERT_TRUE(storage->Init());
     EXPECT_FALSE(storage->StagingRelayable());
+
+    // With strict the storage does not start, and can still be shut down.
+    storage.reset();
+    config.strict = true;
+    storage = MakePinnedStorage(config, *client, endpoint);
+    const auto started = storage->Init();
+    ASSERT_FALSE(started);
+    EXPECT_EQ(started.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    storage.reset();
+    config.relay_reads = false;  // strict alone asks for nothing
+    storage = MakePinnedStorage(config, *client, endpoint);
+    EXPECT_TRUE(storage->Init());
+}
+
+// Strict refuses a sparse data file that the disk cannot hold. On tmpfs, where
+// a preallocation beyond the capacity fails before it takes any space.
+TEST_F(FileStorageTest, StrictNeedsRoomForTheOffsetDataFile) {
+    struct statfs shm{};
+    if (::statfs("/dev/shm", &shm) != 0 || shm.f_type != 0x01021994 ||
+        shm.f_blocks == 0 || shm.f_blocks * shm.f_bsize > (1ULL << 30)) {
+        GTEST_SKIP() << "/dev/shm is not a tmpfs limited to 1 GiB or less";
+    }
+    std::string dir = "/dev/shm/strict_offset_XXXXXX";
+    ASSERT_NE(::mkdtemp(dir.data()), nullptr);
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.storage_filepath = dir;
+    config.local_buffer_size = 1024 * 1024;
+    config.total_size_limit =
+        static_cast<int64_t>(shm.f_blocks * shm.f_bsize + (1ULL << 30));
+    {
+        FileStorage storage(config, nullptr, "localhost:9003");
+        EXPECT_TRUE(InitStorageBackend(storage));
+    }
+    config.strict = true;
+    {
+        FileStorage storage(config, nullptr, "localhost:9003");
+        EXPECT_FALSE(InitStorageBackend(storage));
+    }
+    EXPECT_EQ(fs::file_size(fs::path(dir) / "kv_cache.data"), 0u);
+    fs::remove_all(dir);
 }
 
 // The response as owners and readers without relay support know it.

@@ -338,6 +338,11 @@ struct FileStorageConfig {
     // read theirs that way. Both the owner and the reader need it.
     bool relay_reads = false;
 
+    // Fail the start instead of going on without io_uring, the pinned buffer,
+    // the relay or the preallocated data file (offset backend), where they were
+    // asked for.
+    bool strict = false;
+
     // How long a read of offloaded objects waits for space in the buffer above
     // before it fails with BUFFER_OVERFLOW; 0 fails it at once. Capped at half
     // of client_buffer_gc_ttl_ms, because the wait counts against the reader's

@@ -5140,6 +5140,16 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
 
         // Use fallocate if available, otherwise ftruncate
         if (fallocate(fd_guard.get(), 0, 0, capacity_) != 0) {
+            if (file_storage_config_.strict) {
+                PLOG(ERROR) << "MOONCAKE_OFFLOAD_STRICT is set and "
+                            << data_file_path_ << " cannot be preallocated to "
+                            << capacity_ << " bytes: refusing to start";
+                // A failed fallocate keeps the blocks it got.
+                if (ftruncate(fd_guard.get(), 0) != 0) {
+                    PLOG(WARNING) << "ftruncate " << data_file_path_;
+                }
+                return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+            }
             // Fallback to ftruncate
             if (ftruncate(fd_guard.get(), capacity_) != 0) {
                 LOG(ERROR) << "Failed to preallocate file: " << data_file_path_

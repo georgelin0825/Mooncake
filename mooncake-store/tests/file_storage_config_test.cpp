@@ -50,6 +50,7 @@ struct FileStorageEnvironment {
     ScopedEnvVar staging_use_hugepage{"MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE"};
     ScopedEnvVar pin_staging{"MOONCAKE_OFFLOAD_PIN_STAGING"};
     ScopedEnvVar relay{"MOONCAKE_OFFLOAD_RELAY"};
+    ScopedEnvVar strict{"MOONCAKE_OFFLOAD_STRICT"};
     ScopedEnvVar staging_wait_ms{"MOONCAKE_OFFLOAD_STAGING_WAIT_MS"};
     ScopedEnvVar pinned_restore_arena_size{
         "MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES"};
@@ -201,6 +202,14 @@ TEST_F(FileStorageConfigTest, ReadsRelay) {
     EXPECT_NE(::testing::internal::GetCapturedStderr().find(
                   "Ignoring invalid MOONCAKE_OFFLOAD_RELAY='maybe'"),
               std::string::npos);
+}
+
+TEST_F(FileStorageConfigTest, ReadsStrict) {
+    EXPECT_FALSE(FileStorageConfig::FromEnvironment().strict);
+    env.strict.Set("1");
+    EXPECT_TRUE(FileStorageConfig::FromEnvironment().strict);
+    env.strict.Set("off");
+    EXPECT_FALSE(FileStorageConfig::FromEnvironment().strict);
 }
 
 TEST_F(FileStorageConfigTest, ReadsPinStaging) {

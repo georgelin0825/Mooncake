@@ -128,6 +128,9 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
                     Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_PIN_STAGING,
                                     std::string{}));
     config.relay_reads = RelayReadsFromEnvironment();
+    config.strict = ParseSwitch(
+        "MOONCAKE_OFFLOAD_STRICT",
+        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_STRICT, std::string{}));
     config.staging_wait_ms = Environ::ReadOr(
         Variables::MOONCAKE_OFFLOAD_STAGING_WAIT_MS, config.staging_wait_ms);
 

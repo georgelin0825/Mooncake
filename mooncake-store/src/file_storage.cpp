@@ -228,6 +228,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         LOG(ERROR) << "MOONCAKE_OFFLOAD_USE_URING is set but io_uring is "
                       "unavailable; using POSIX file I/O";
         config_.use_uring = false;
+        uring_refused_ = true;
     }
 #endif
 
@@ -419,13 +420,33 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
     return {};
 }
 
+tl::expected<void, ErrorCode> FileStorage::CheckStrict() const {
+    if (!config_.strict) return {};
+    const char* missing = nullptr;
+    if (uring_refused_) {
+        missing = "MOONCAKE_OFFLOAD_USE_URING";
+    } else if (config_.pin_staging && !staging_pinned_) {
+        missing = "MOONCAKE_OFFLOAD_PIN_STAGING";
+    } else if (config_.relay_reads && staging_registered_ &&
+               !staging_relayable_.load()) {
+        missing = "MOONCAKE_OFFLOAD_RELAY";
+    }
+    if (!missing) return {};
+    LOG(ERROR) << "MOONCAKE_OFFLOAD_STRICT is set and " << missing
+               << " did not take effect: refusing to start";
+    return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+}
+
 tl::expected<void, ErrorCode> FileStorage::Init() {
+    // Before the buffer is registered, and again once the relay is known.
+    if (auto strict = CheckStrict(); !strict) return strict;
     auto register_memory_result = RegisterLocalMemory();
     if (!register_memory_result) {
         LOG(ERROR) << "Failed to register local memory: "
                    << register_memory_result.error();
         return register_memory_result;
     }
+    if (auto strict = CheckStrict(); !strict) return strict;
     auto init_storage_backend_result = storage_backend_->Init();
     if (!init_storage_backend_result) {
         LOG(ERROR) << "Failed to init storage backend: "
