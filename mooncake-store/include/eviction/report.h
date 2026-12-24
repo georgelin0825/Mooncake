@@ -34,6 +34,8 @@ enum class DropReason : uint8_t {
     kOffloadCap,
     // The offload could not be queued.
     kOffloadRejected,
+    // No store that holds the object has a local disk.
+    kNoDisk,
 };
 
 // What reclaiming one object did. Move-only: it carries the replicas taken off
@@ -74,6 +76,7 @@ struct Report {
     // Objects dropped without the offload due for them, by DropReason.
     uint64_t offload_cap_drops = 0;
     uint64_t offload_rejected_drops = 0;
+    uint64_t no_disk_drops = 0;
     // An OpLog write failed and cut the run short.
     bool stopped = false;
     // The reclaimer could take nothing more (see Effect::exhausted) and the
@@ -103,6 +106,7 @@ struct Report {
         offload_bytes += other.offload_bytes;
         offload_cap_drops += other.offload_cap_drops;
         offload_rejected_drops += other.offload_rejected_drops;
+        no_disk_drops += other.no_disk_drops;
         stopped = stopped || other.stopped;
         exhausted = exhausted || other.exhausted;
         visited += other.visited;
@@ -130,6 +134,8 @@ struct Report {
             ++offload_cap_drops;
         } else if (effect.reason == DropReason::kOffloadRejected) {
             ++offload_rejected_drops;
+        } else if (effect.reason == DropReason::kNoDisk) {
+            ++no_disk_drops;
         }
     }
 };

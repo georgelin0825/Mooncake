@@ -404,6 +404,20 @@ struct MasterService::MemoryEviction {
             return pushed;
         }
 
+        // A segment being unmounted has no owner: unknown, not without disk.
+        bool HasDisk(Replica& source) const override {
+            const auto names = source.get_segment_names();
+            if (names.size() != 1 || !names.front()) {
+                return true;
+            }
+            const auto client_id =
+                service_.segment_pool_.AcquireReadAccess()
+                    .Catalog()
+                    .FindOwnerClientId(*names.front(), RegionMedia::MEMORY);
+            return !client_id ||
+                   service_.local_ssd_manager_.HasClient(*client_id);
+        }
+
         bool AllFull() const override {
             return eviction_.async.enabled &&
                    !eviction_.Survey().any_owner_has_room;
@@ -536,6 +550,25 @@ struct MasterService::MemoryEviction {
         return in_flight;
     }
 
+    // Whether a store without a local disk holds any memory.
+    bool AnyMemoryWithoutDisk() const {
+        const auto usage = service.segment_pool_.GetMemoryUsageSnapshot();
+        for (const auto& [name, segment] : usage.segments) {
+            if (segment.used_bytes == 0) {
+                continue;
+            }
+            const auto client_id =
+                service.segment_pool_.AcquireReadAccess()
+                    .Catalog()
+                    .FindOwnerClientId(name, RegionMedia::MEMORY);
+            if (client_id &&
+                !service.local_ssd_manager_.HasClient(*client_id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static void PublishGauges(const InFlight& in_flight) {
         auto& metrics = MasterMetricManager::instance();
         metrics.set_offload_evict_pending(
@@ -583,7 +616,16 @@ struct MasterService::MemoryEviction {
         if (effective_ratio <= high_watermark && !pressure) {
             return {};
         }
-        if (!pressure && !in_flight.any_owner_has_room) {
+        // With no room anywhere a round could only free what needs none:
+        // with drop_without_disk, the objects of the stores without a disk.
+        // Finding them walks past all the full owners keep, so only when
+        // there are some, and not too often.
+        const bool no_room = !pressure && !in_flight.any_owner_has_room;
+        const auto started = std::chrono::steady_clock::now();
+        const bool scan_past_full =
+            service.offload_config_.offload_drop_without_disk &&
+            started >= next_scan_past_full_ && AnyMemoryWithoutDisk();
+        if (no_room && !scan_past_full) {
             metrics.inc_offload_evict_round_skipped("no_room");
             return {.tick = AsyncEvictionTick::kNoRoom};
         }
@@ -606,10 +648,16 @@ struct MasterService::MemoryEviction {
                   << " need_mem_eviction=" << allocation_failed
                   << " pressure=" << pressure << " wait_for_landings=" << wait
                   << " eviction_ratio=" << service.eviction_ratio_;
-        const BatchEvictResult result =
-            service.BatchEvict(target, lowerbound, watermark_pressure,
-                               /*queue_offloads=*/!wait);
+        const BatchEvictResult result = service.BatchEvict(
+            target, lowerbound, watermark_pressure,
+            /*queue_offloads=*/!wait && !no_room, scan_past_full);
         LOG(INFO) << "[EVICT-DONE] BatchEvict execution completed.";
+        if (scan_past_full && !pressure && !Survey().any_owner_has_room) {
+            const auto now = std::chrono::steady_clock::now();
+            next_scan_past_full_ =
+                now + std::max<std::chrono::steady_clock::duration>(
+                          kScanPastFullRest * (now - started), async.backoff);
+        }
         if (wait) {
             // The next failed allocation raises the flag again.
             service.need_mem_eviction_.store(false, std::memory_order_relaxed);
@@ -675,8 +723,14 @@ struct MasterService::MemoryEviction {
         return std::move(effect->detached);
     }
 
+    // A round that went on past full owners rests this many times as long as
+    // it took before the next one may: a tenth of the eviction thread.
+    static constexpr int kScanPastFullRest = 9;
+
     MasterService& service;
     const AsyncOffload async;
+    // Only the thread that runs the async rounds uses it.
+    std::chrono::steady_clock::time_point next_scan_past_full_{};
     Policy policy;
     ImmediateReclaimer immediate;
     OpLogReclaimer oplog;
@@ -963,6 +1017,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
                          "cap will be evicted without disk offload";
         }
     }
+    if (offload_on_evict && offload_config_.offload_drop_without_disk) {
+        LOG(INFO) << "offload_drop_without_disk: objects of stores without a "
+                     "local disk are evicted without disk offload";
+    }
     MemoryEviction::AsyncOffload async_offload;
     if (offload_config_.offload_on_evict_async) {
         const double room =
@@ -1034,7 +1092,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
             .offload_on_evict = offload_on_evict,
             .offload = {.cap = offload_config_.OffloadCap(),
                         .force_evict = offload_config_.offload_force_evict,
-                        .async = offload_async_},
+                        .async = offload_async_,
+                        .drop_without_disk =
+                            offload_config_.offload_drop_without_disk},
             .async = async_offload});
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY. Only meaningful when offload is enabled
@@ -11007,7 +11067,7 @@ size_t MasterService::EndExpiredOffloads(
 
 MasterService::BatchEvictResult MasterService::BatchEvict(
     double evict_ratio_target, double evict_ratio_lowerbound,
-    bool watermark_pressure, bool queue_offloads) {
+    bool watermark_pressure, bool queue_offloads, bool scan_past_full) {
     // Consume the allocation-pressure signal before this round. A new failure
     // during the round remains visible to the next iteration.
     const bool allocation_pressure =
@@ -11033,7 +11093,7 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
         const bool pressure = allocation_pressure || watermark_pressure;
         goal.count_queued = !(pressure && memory_eviction_->async.force_evict);
         offload_scope.emplace(memory_eviction_->offloading, pressure,
-                              queue_offloads);
+                              queue_offloads, scan_past_full);
     }
     const eviction::Report report =
         memory_eviction_->evictor.Run(eviction::Scope::All(), goal);

@@ -212,6 +212,7 @@ struct MasterConfig {
     // Offload-on-evict: defer LOCAL_DISK offload to eviction time
     bool offload_on_evict = false;
     bool offload_force_evict = false;
+    bool offload_drop_without_disk = false;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
     // Async offload-on-evict (docs/source/deployment/ssd/ssd-offload.md):
@@ -352,6 +353,7 @@ class MasterServiceSupervisorConfig {
     bool enable_cxl = false;
     bool offload_on_evict = false;
     bool offload_force_evict = false;
+    bool offload_drop_without_disk = false;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
     bool offload_on_evict_async = false;
@@ -422,6 +424,7 @@ class MasterServiceSupervisorConfig {
         enable_offload = config.enable_offload;
         offload_on_evict = config.offload_on_evict;
         offload_force_evict = config.offload_force_evict;
+        offload_drop_without_disk = config.offload_drop_without_disk;
         offloading_queue_limit = config.offloading_queue_limit;
         offload_cap_ratio = config.offload_cap_ratio;
         offload_on_evict_async = config.offload_on_evict_async;
@@ -602,6 +605,7 @@ class MasterServiceSupervisorConfig {
                 enable_offload.IsSet() ? bool(enable_offload) : false,
             .offload_on_evict = offload_on_evict,
             .offload_force_evict = offload_force_evict,
+            .offload_drop_without_disk = offload_drop_without_disk,
             .offloading_queue_limit = offloading_queue_limit,
             .offload_cap_ratio = offload_cap_ratio,
             .offload_on_evict_async = offload_on_evict_async,
@@ -649,6 +653,7 @@ class WrappedMasterServiceConfig {
     bool enable_offload = false;
     bool offload_on_evict = false;
     bool offload_force_evict = false;
+    bool offload_drop_without_disk = false;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
     bool offload_on_evict_async = false;
@@ -757,6 +762,7 @@ class WrappedMasterServiceConfig {
         enable_offload = config.enable_offload;
         offload_on_evict = config.offload_on_evict;
         offload_force_evict = config.offload_force_evict;
+        offload_drop_without_disk = config.offload_drop_without_disk;
         offloading_queue_limit = config.offloading_queue_limit;
         offload_cap_ratio = config.offload_cap_ratio;
         offload_on_evict_async = config.offload_on_evict_async;
@@ -900,6 +906,7 @@ class WrappedMasterServiceConfig {
         enable_offload = config.enable_offload;
         offload_on_evict = config.offload_on_evict;
         offload_force_evict = config.offload_force_evict;
+        offload_drop_without_disk = config.offload_drop_without_disk;
         offloading_queue_limit = config.offloading_queue_limit;
         offload_cap_ratio = config.offload_cap_ratio;
         offload_on_evict_async = config.offload_on_evict_async;
@@ -1526,6 +1533,8 @@ class MasterServiceConfig {
         offload_config.enable_offload = config.enable_offload;
         offload_config.offload_on_evict = config.offload_on_evict;
         offload_config.offload_force_evict = config.offload_force_evict;
+        offload_config.offload_drop_without_disk =
+            config.offload_drop_without_disk;
         offload_config.offloading_queue_limit = config.offloading_queue_limit;
         offload_config.offload_cap_ratio = config.offload_cap_ratio;
         offload_config.offload_on_evict_async = config.offload_on_evict_async;

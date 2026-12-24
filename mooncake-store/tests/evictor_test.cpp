@@ -711,6 +711,10 @@ class FakeOffloadQueue final : public eviction::OffloadQueue {
         return result;
     }
 
+    bool HasDisk(Replica& source) const override {
+        return !no_disk && source.id() != no_disk_source;
+    }
+
     bool AllFull() const override {
         return report_all_full && pushed.size() >= capacity;
     }
@@ -719,6 +723,8 @@ class FakeOffloadQueue final : public eviction::OffloadQueue {
     std::optional<ReplicaID> rejected_source;
     Pushed::Result refused_as = Pushed::Result::kOwnerFull;
     bool report_all_full = false;
+    bool no_disk = false;
+    std::optional<ReplicaID> no_disk_source;
     uint64_t token = 0;
     size_t attempts = 0;
     std::vector<std::string> pushed;
@@ -888,6 +894,84 @@ TEST_F(OffloadingReclaimerTest, AsyncForceEvictDropsOnlyUnderPressure) {
     ASSERT_TRUE(dropped.has_value());
     EXPECT_EQ(dropped->outcome, Outcome::kDropped);
     EXPECT_EQ(dropped->reason, eviction::DropReason::kOffloadRejected);
+}
+
+// Nothing can take the copy of an object whose stores have no disk: with
+// drop_without_disk it goes at once, not even counted as an offload tried.
+TEST_F(OffloadingReclaimerTest, WithoutADiskTheObjectGoesOnlyIfAsked) {
+    Publish("a", "k", seconds(10));
+    queue_.no_disk = true;
+    queue_.capacity = 0;
+    queue_.refused_as = FakeOffloadQueue::Pushed::Result::kRejected;
+
+    auto kept = Apply("k", {.async = true});
+    ASSERT_TRUE(kept.has_value());
+    EXPECT_EQ(kept->outcome, Outcome::kKept);
+    EXPECT_EQ(queue_.attempts, 1u);
+
+    // Also right after that refusal, which holds back a retry.
+    auto dropped = Apply("k", {.async = true, .drop_without_disk = true});
+    ASSERT_TRUE(dropped.has_value());
+    EXPECT_EQ(dropped->outcome, Outcome::kDropped);
+    EXPECT_EQ(dropped->reason, eviction::DropReason::kNoDisk);
+    EXPECT_EQ(queue_.attempts, 1u);
+}
+
+// One store with a disk is enough to keep the data.
+TEST_F(OffloadingReclaimerTest, OneStoreWithADiskStillGetsTheOffload) {
+    Publish("a", "k", seconds(10), {}, /*replicas=*/2);
+    {
+        auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Read("k");
+        const auto id = hold->metadata().GetAllReplicas()[0].id();
+        queue_.no_disk_source = id;
+        queue_.rejected_source = id;
+    }
+
+    auto effect = Apply("k", {.async = true, .drop_without_disk = true});
+
+    ASSERT_TRUE(effect.has_value());
+    EXPECT_EQ(effect->outcome, Outcome::kOffloadQueued);
+    EXPECT_EQ(queue_.pushed, std::vector<std::string>{"k"});
+}
+
+// A full disk is not a missing one.
+TEST_F(OffloadingReclaimerTest, DropWithoutDiskKeepsWhatAFullDiskRefuses) {
+    Publish("a", "k", seconds(10));
+    queue_.capacity = 0;
+    queue_.report_all_full = true;
+
+    auto effect = Apply("k", {.async = true, .drop_without_disk = true});
+
+    ASSERT_TRUE(effect.has_value());
+    EXPECT_EQ(effect->outcome, Outcome::kKept);
+    // Objects without a disk may still come in this run.
+    EXPECT_FALSE(effect->exhausted);
+}
+
+// A run told not to look for them ends there, and the next is not affected.
+TEST_F(OffloadingReclaimerTest, ARunMayBeToldToEndOnceEveryDiskIsFull) {
+    Publish("a", "k", seconds(10));
+    queue_.capacity = 0;
+    queue_.report_all_full = true;
+    eviction::OffloadingReclaimer reclaimer(
+        inner_, queue_, {.async = true, .drop_without_disk = true});
+    const auto exhausted = [&] {
+        auto& ns = namespaces_.GetOrCreate(TenantId("a"));
+        auto hold = ns.objects.Write("k");
+        eviction::Plan plan;
+        plan.release.push_back(hold->metadata().GetAllReplicas()[0].id());
+        auto effect = reclaimer.Apply(ns, *hold, plan, eviction::Report{});
+        return effect.has_value() && effect->exhausted;
+    };
+
+    {
+        eviction::OffloadingReclaimer::RunScope scope(reclaimer,
+                                                      /*pressure=*/false,
+                                                      /*queueing=*/true,
+                                                      /*scan_past_full=*/false);
+        EXPECT_TRUE(exhausted());
+    }
+    EXPECT_FALSE(exhausted());
 }
 
 // The task carries the token the copy was queued with.

@@ -236,6 +236,9 @@ class LocalSsdManager {
     // released once its mailbox is let go.
     std::optional<UnregisteredClient> UnregisterClient(const UUID& client_id);
 
+    // Whether the client has registered a local disk.
+    bool HasClient(const UUID& client_id) const;
+
     // UUIDs of all registered LocalSSD clients. Used to rebuild client
     // liveness records after an HA snapshot restore.
     std::vector<UUID> GetClientIds() const;

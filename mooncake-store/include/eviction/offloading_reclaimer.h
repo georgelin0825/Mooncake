@@ -25,6 +25,11 @@
 //   offload_retry_after), unless the round may drop it. Once every
 //   destination is full the run ends (Effect::exhausted), except under
 //   pressure, when objects already on disk can still go.
+// - With drop_without_disk, an object no store of which has a local disk goes
+//   through the inner reclaimer as if there were no offload, whatever the cap,
+//   the pressure or the room elsewhere: nothing could ever take its copy. A
+//   run then goes on after every destination is full, since such objects may
+//   still come, unless told not to (SetScanPastFull).
 
 #include <atomic>
 #include <chrono>
@@ -65,6 +70,11 @@ class OffloadQueue {
     // appended to `mirror_clients`.
     virtual Pushed Push(const TenantId& tenant_id, const std::string& key,
                         Replica& source, std::vector<UUID>* mirror_clients) = 0;
+    // Whether the host of `source` has a local disk registered, full or not.
+    // Unknown counts as having one.
+    [[nodiscard]] virtual bool HasDisk(Replica& /*source*/) const {
+        return true;
+    }
     // Whether every destination is full, so no push can succeed now.
     [[nodiscard]] virtual bool AllFull() const { return false; }
 
@@ -86,6 +96,8 @@ class OffloadingReclaimer final : public Reclaimer {
         // Async offload-on-evict: no cap, and force_evict only under
         // pressure.
         bool async = false;
+        // Release an object none of whose stores has a local disk.
+        bool drop_without_disk = false;
     };
 
     // `inner` and `queue` outlive the reclaimer.
@@ -115,20 +127,28 @@ class OffloadingReclaimer final : public Reclaimer {
         queueing_.store(queueing, std::memory_order_relaxed);
     }
 
-    // Sets pressure and queueing for one run and puts the defaults back
-    // when it ends.
+    // Async, with drop_without_disk: whether the runs from now on go on once
+    // every destination is full, to find the objects without a disk.
+    void SetScanPastFull(bool scan) {
+        scan_past_full_.store(scan, std::memory_order_relaxed);
+    }
+
+    // Sets these for one run and puts the defaults back when it ends.
     class RunScope {
        public:
-        RunScope(OffloadingReclaimer& reclaimer, bool pressure, bool queueing)
+        RunScope(OffloadingReclaimer& reclaimer, bool pressure, bool queueing,
+                 bool scan_past_full = true)
             : reclaimer_(reclaimer) {
             reclaimer_.SetPressure(pressure);
             reclaimer_.SetQueueing(queueing);
+            reclaimer_.SetScanPastFull(scan_past_full);
         }
         RunScope(const RunScope&) = delete;
         RunScope& operator=(const RunScope&) = delete;
         ~RunScope() {
             reclaimer_.SetPressure(false);
             reclaimer_.SetQueueing(true);
+            reclaimer_.SetScanPastFull(true);
         }
 
        private:
@@ -136,6 +156,8 @@ class OffloadingReclaimer final : public Reclaimer {
     };
 
    private:
+    // Whether no replica the plan releases sits on a host with a local disk.
+    bool NoDiskFor(ObjectMetadata& metadata, const Plan& plan) const;
     // The plan carried out by the inner reclaimer, without an offload.
     tl::expected<Effect, ErrorCode> WithoutOffload(
         metadata::Namespace& ns, const route::WriteGuard& hold,
@@ -146,6 +168,7 @@ class OffloadingReclaimer final : public Reclaimer {
     const Options options_;
     std::atomic<bool> pressure_{false};
     std::atomic<bool> queueing_{true};
+    std::atomic<bool> scan_past_full_{true};
 };
 
 }  // namespace eviction

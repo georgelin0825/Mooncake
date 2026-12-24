@@ -1021,6 +1021,7 @@ Flags for controlling data movement between DRAM and SSD.
 | `--enable_offload` | `false` | Enable offload from DRAM to SSD |
 | `--offload_on_evict` | `false` | Defer offload to eviction time rather than at `Put` |
 | `--offload_force_evict` | `false` | Force-evict objects exceeding capacity without offload |
+| `--offload_drop_without_disk` | `false` | With offload-on-evict, evict without offload the objects held only by stores that have no local disk |
 | `--offloading_queue_limit` | `50000` | Max number of objects allowed in the offloading queue per local disk segment. Increase to allow more objects to be offloaded to SSD before force-eviction kicks in |
 | `--offload_cap_ratio` | `0.5` | Per-cycle offload cap as a fraction of `offloading_queue_limit` (range `[0.0, 1.0]`). Controls how many objects can be queued for offload in a single eviction cycle before falling back to force-evict |
 | `--offload_on_evict_async` | `false` | Asynchronous offload-on-evict (needs `--offload_on_evict=true`, no OpLog): queued offloads count toward each eviction cycle, each store has at most `offloading_queue_limit * offload_cap_ratio` copies in flight, and memory is freed as its copy lands. See the SSD offload guide |

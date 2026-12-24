@@ -80,6 +80,10 @@ void LogObserver::OnRunEnd(const Scope& scope, const Report& report) {
                      << " object(s); force-evicted without disk offload "
                         "(offload_force_evict=true).";
     }
+    if (report.no_disk_drops > 0) {
+        VLOG(1) << prefix << "Evicted " << report.no_disk_drops << " object(s)"
+                << whose << " held by stores without a local disk.";
+    }
 }
 
 }  // namespace eviction

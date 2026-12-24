@@ -444,6 +444,10 @@ bool LocalSsdManager::TryReserveBytes(const UUID& client_id, uint64_t bytes) {
     return true;
 }
 
+bool LocalSsdManager::HasClient(const UUID& client_id) const {
+    return FindClient(client_id).has_value();
+}
+
 bool LocalSsdManager::AdjustUsedBytes(const UUID& client_id, int64_t delta) {
     auto client = FindClient(client_id);
     if (!client) {

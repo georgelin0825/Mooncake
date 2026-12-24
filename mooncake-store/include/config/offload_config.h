@@ -15,6 +15,10 @@ struct OffloadConfig {
     bool enable_offload = false;
     bool offload_on_evict = false;
     bool offload_force_evict = false;
+    // Offload-on-evict: an object none of whose stores has a local disk goes
+    // as it would without offload, instead of waiting for an offload nobody
+    // can take.
+    bool offload_drop_without_disk = false;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
     // Async offload-on-evict (docs/source/deployment/ssd/ssd-offload.md):

@@ -98,6 +98,20 @@ class OffloadOnEvictAsyncTest : public ::testing::Test {
         return {client_id, name, segment.id};
     }
 
+    // A client with a memory segment and no local disk.
+    static Owner MountDisklessOwner(MasterService& service,
+                                    const std::string& name, size_t base) {
+        Segment segment;
+        segment.id = generate_uuid();
+        segment.name = name;
+        segment.base = base;
+        segment.size = kSegment;
+        segment.te_endpoint = name;
+        const UUID client_id = generate_uuid();
+        EXPECT_TRUE(service.MountSegment(segment, client_id).has_value());
+        return {client_id, name, segment.id};
+    }
+
     // Puts `key` in `owner`'s memory, its lease run out `age` ago (PutEnd
     // leaves none), so keys put together still have an order.
     static void Put(MasterService& service, const Owner& owner,
@@ -558,6 +572,117 @@ TEST_F(OffloadOnEvictAsyncTest, AFullOwnerHoldsBackOnlyItsOwnObjects) {
     // Kept, not dropped.
     EXPECT_EQ(Inspect(*service, "a3").memory, 1u);
     EXPECT_FALSE(Inspect(*service, "a3").offloading);
+}
+
+// A pool where only some stores have an SSD. By default what the others hold
+// stays in memory, since no disk takes its copy ...
+TEST_F(OffloadOnEvictAsyncTest, WithoutADiskObjectsStayByDefault) {
+    auto service = Start();
+    MasterServiceTestPeer peer(*service);
+    const Owner disk = MountOwner(*service, "seg_a", 0x300000000);
+    const Owner bare = MountDisklessOwner(*service, "seg_b", 0x400000000);
+    Put(*service, bare, "bare", seconds(100));
+    Put(*service, disk, "disk", seconds(10));
+
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+
+    EXPECT_EQ(Inspect(*service, "bare").memory, 1u);
+    EXPECT_FALSE(Inspect(*service, "bare").offloading);
+    EXPECT_TRUE(Inspect(*service, "disk").offloading);
+}
+
+// ... with offload_drop_without_disk it goes in an ordinary round, and what
+// the store with the disk holds is still offloaded.
+TEST_F(OffloadOnEvictAsyncTest, DropWithoutDiskFreesTheStoresWithoutOne) {
+    auto config = AsyncConfig();
+    config.offload_config.offload_drop_without_disk = true;
+    auto service = Start(config);
+    MasterServiceTestPeer peer(*service);
+    const Owner disk = MountOwner(*service, "seg_a", 0x300000000);
+    const Owner bare = MountDisklessOwner(*service, "seg_b", 0x400000000);
+    Put(*service, bare, "bare", seconds(100));
+    Put(*service, disk, "disk", seconds(10));
+
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+
+    EXPECT_FALSE(Inspect(*service, "bare").exists);
+    EXPECT_TRUE(Inspect(*service, "disk").offloading);
+    EXPECT_EQ(Inspect(*service, "disk").memory, 1u);
+}
+
+// While every disk is full the tick still runs, for the stores without one,
+// and drops nothing of the full store's.
+TEST_F(OffloadOnEvictAsyncTest, DropWithoutDiskGoesOnWhileEveryDiskIsFull) {
+    auto config = AsyncConfig();
+    config.offload_config.offload_drop_without_disk = true;
+    config.offload_config.offloading_queue_limit = 2;  // room 1
+    config.eviction_high_watermark_ratio = 0.0;
+    config.eviction_ratio = 1.0;
+    auto service = Start(config);
+    MasterServiceTestPeer peer(*service);
+    const Owner disk = MountOwner(*service, "seg_a", 0x300000000);
+    const Owner bare = MountDisklessOwner(*service, "seg_b", 0x400000000);
+    PutAll(*service, disk, "k", 3);
+
+    ASSERT_EQ(peer.RunAsyncOffloadEvictionTickForTesting(), Tick::kRan);
+    ASSERT_EQ(peer.OffloadsInFlight().objects(disk.client_id), 1u);
+    // The youngest key, behind those the full store keeps.
+    Put(*service, bare, "bare", seconds(1));
+
+    ASSERT_EQ(peer.RunAsyncOffloadEvictionTickForTesting(), Tick::kRan);
+
+    EXPECT_FALSE(Inspect(*service, "bare").exists);
+    for (const char* key : {"k0", "k1", "k2"}) {
+        EXPECT_EQ(Inspect(*service, key).memory, 1u) << key;
+    }
+    EXPECT_EQ(peer.OffloadsInFlight().objects(disk.client_id), 1u);
+}
+
+// With nothing held by a store without a disk, a full pool runs no round.
+TEST_F(OffloadOnEvictAsyncTest, DropWithoutDiskLooksOnlyForWhatIsThere) {
+    auto config = AsyncConfig();
+    config.offload_config.offload_drop_without_disk = true;
+    config.offload_config.offloading_queue_limit = 2;  // room 1
+    config.eviction_high_watermark_ratio = 0.0;
+    config.eviction_ratio = 1.0;
+    auto service = Start(config);
+    MasterServiceTestPeer peer(*service);
+    const Owner disk = MountOwner(*service, "seg_a", 0x300000000);
+    MountDisklessOwner(*service, "seg_b", 0x400000000);
+    PutAll(*service, disk, "k", 3);
+
+    ASSERT_EQ(peer.RunAsyncOffloadEvictionTickForTesting(), Tick::kRan);
+    EXPECT_EQ(peer.RunAsyncOffloadEvictionTickForTesting(), Tick::kNoRoom);
+}
+
+// A round that walked past a full store rests before the next, even when a
+// copy lands meanwhile, which ends the no-progress backoff. The store's own
+// objects still take the room that opened.
+TEST_F(OffloadOnEvictAsyncTest, DropWithoutDiskRestsBetweenLongWalks) {
+    auto config = AsyncConfig();
+    config.offload_config.offload_drop_without_disk = true;
+    config.offload_config.offload_on_evict_backoff_ms = 600'000;
+    config.offload_config.offloading_queue_limit = 2;  // room 1
+    config.eviction_high_watermark_ratio = 0.0;
+    config.eviction_ratio = 1.0;
+    auto service = Start(config);
+    MasterServiceTestPeer peer(*service);
+    const Owner disk = MountOwner(*service, "seg_a", 0x300000000);
+    const Owner bare = MountDisklessOwner(*service, "seg_b", 0x400000000);
+    PutAll(*service, disk, "k", 4);
+    Put(*service, bare, "bare0", seconds(1));
+
+    ASSERT_EQ(peer.RunAsyncOffloadEvictionTickForTesting(), Tick::kRan);
+    ASSERT_FALSE(Inspect(*service, "bare0").exists);
+
+    Put(*service, bare, "bare1", seconds(1));
+    const auto taken = Take(*service, disk);
+    ASSERT_EQ(taken.size(), 1u);
+    Land(*service, disk, taken);
+    ASSERT_EQ(peer.RunAsyncOffloadEvictionTickForTesting(), Tick::kRan);
+
+    EXPECT_EQ(peer.OffloadsInFlight().objects(disk.client_id), 1u);
+    EXPECT_TRUE(Inspect(*service, "bare1").exists);
 }
 
 // The trigger holds a round back while no owner has room, and after a round

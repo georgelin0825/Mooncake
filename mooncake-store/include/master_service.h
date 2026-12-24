@@ -1204,7 +1204,9 @@ class MasterService {
     // Async offload-on-evict: `watermark_pressure` (usage past the trigger's
     // force_evict line) lets force_evict drop what it cannot queue, as an
     // allocation failure does; `queue_offloads` false (while waiting for
-    // landings) frees only what is already on disk.
+    // landings) frees only what is already on disk; `scan_past_full` false
+    // ends the round once every owner is full, though objects without a disk
+    // might come later (offload_drop_without_disk).
     struct BatchEvictResult {
         // Memory went back to the allocator in the round itself, not once an
         // offload lands or an OpLog record is durable.
@@ -1216,7 +1218,8 @@ class MasterService {
     BatchEvictResult BatchEvict(double evict_ratio_target,
                                 double evict_ratio_lowerbound,
                                 bool watermark_pressure = false,
-                                bool queue_offloads = true);
+                                bool queue_offloads = true,
+                                bool scan_past_full = true);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
     using NamespaceEvictionResult = StoreControl::EvictionResult;

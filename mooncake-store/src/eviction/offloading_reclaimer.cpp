@@ -8,6 +8,22 @@
 namespace mooncake {
 namespace eviction {
 
+bool OffloadingReclaimer::NoDiskFor(ObjectMetadata& metadata,
+                                    const Plan& plan) const {
+    bool any = false;
+    for (const ReplicaID id : plan.release) {
+        Replica* source = metadata.GetReplicaByID(id);
+        if (source == nullptr) {
+            continue;
+        }
+        if (queue_.HasDisk(*source)) {
+            return false;
+        }
+        any = true;
+    }
+    return any;
+}
+
 tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
     metadata::Namespace& ns, const route::WriteGuard& hold, const Plan& plan,
     const Report& so_far) {
@@ -22,6 +38,9 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
     // The replica an offload in flight pinned keeps the data until it lands.
     if (hold.state().offloading_task()) {
         return inner_.Apply(ns, hold, plan, so_far);
+    }
+    if (options_.drop_without_disk && NoDiskFor(metadata, plan)) {
+        return WithoutOffload(ns, hold, plan, so_far, DropReason::kNoDisk);
     }
     if (!options_.async && options_.force_evict &&
         static_cast<long>(so_far.Count(Outcome::kOffloadQueued)) >=
@@ -101,8 +120,11 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
             state.DelayOffloadRetry(now + kRetryBackoff);
         }
         // Every destination full and no pressure to free anything else:
-        // nothing later in this run can be queued.
-        kept.exhausted = owner_full && !pressure && queue_.AllFull();
+        // nothing later in this run can be queued. Objects without a disk
+        // need no room, so with drop_without_disk the run may go on.
+        const bool go_on = options_.drop_without_disk &&
+                           scan_past_full_.load(std::memory_order_relaxed);
+        kept.exhausted = owner_full && !pressure && !go_on && queue_.AllFull();
     }
     return kept;
 }

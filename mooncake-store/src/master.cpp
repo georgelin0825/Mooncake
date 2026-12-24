@@ -302,6 +302,11 @@ DEFINE_bool(offload_on_evict, false,
             "Defer LOCAL_DISK offload to eviction time instead of PutEnd");
 DEFINE_bool(offload_force_evict, false,
             "Force-evict objects exceeding offload cap without disk offload");
+DEFINE_bool(offload_drop_without_disk, false,
+            "Offload-on-evict: evict an object at once, without disk offload, "
+            "when no store that holds its memory has registered a local disk. "
+            "For pools where only some stores have an SSD; without it such "
+            "objects are kept until --offload_force_evict may drop them");
 DEFINE_uint64(offloading_queue_limit, 50000,
               "Maximum number of objects allowed in the offloading queue per "
               "local disk segment. Increase to allow more objects to be "
@@ -706,6 +711,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetBool("offload_force_evict",
                            &master_config.offload_force_evict,
                            FLAGS_offload_force_evict);
+    default_config.GetBool("offload_drop_without_disk",
+                           &master_config.offload_drop_without_disk,
+                           FLAGS_offload_drop_without_disk);
     {
         uint64_t tmp_offloading_queue_limit = FLAGS_offloading_queue_limit;
         default_config.GetUInt64("offloading_queue_limit",
@@ -1116,6 +1124,12 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.offload_force_evict = FLAGS_offload_force_evict;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_drop_without_disk", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_drop_without_disk =
+            FLAGS_offload_drop_without_disk;
     }
     if ((google::GetCommandLineFlagInfo("offloading_queue_limit", &info) &&
          !info.is_default) ||
@@ -1900,6 +1914,8 @@ int main(int argc, char* argv[]) {
         << ", kv_events_backend_id=" << master_config.kv_events_backend_id
         << ", offload_on_evict=" << master_config.offload_on_evict
         << ", offload_force_evict=" << master_config.offload_force_evict
+        << ", offload_drop_without_disk="
+        << master_config.offload_drop_without_disk
         << ", offloading_queue_limit=" << master_config.offloading_queue_limit
         << ", offload_cap_ratio=" << master_config.offload_cap_ratio
         << ", offload_on_evict_async=" << master_config.offload_on_evict_async
