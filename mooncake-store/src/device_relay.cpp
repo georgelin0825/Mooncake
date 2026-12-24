@@ -23,7 +23,6 @@
 #include <deque>
 #include <map>
 #include <mutex>
-#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -697,15 +696,31 @@ class DeviceRelay::Impl {
     const std::string& endpoint() const { return endpoint_; }
 
     void addRegion(void* base, size_t bytes) {
-        std::unique_lock lock(regions_mutex_);
-        regions_[reinterpret_cast<uint64_t>(base)] = bytes;
+        std::lock_guard<std::mutex> lock(regions_mutex_);
+        auto& region = regions_[reinterpret_cast<uint64_t>(base)];
+        region.bytes = bytes;
+        region.closing = false;
     }
 
-    // Handlers hold the lock shared for a whole request, so this returns
-    // once none of them can still touch the region.
+    // Requests count themselves in on the regions they use, so this waits
+    // for those of this region only: traffic on the others, however steady,
+    // does not hold it up.
     void removeRegion(void* base) {
-        std::unique_lock lock(regions_mutex_);
-        regions_.erase(reinterpret_cast<uint64_t>(base));
+        std::unique_lock<std::mutex> lock(regions_mutex_);
+        const auto address = reinterpret_cast<uint64_t>(base);
+        auto it = regions_.find(address);
+        if (it == regions_.end()) return;
+        it->second.closing = true;
+        // Looked up again after each wait: another caller may have removed it.
+        while (!regions_cv_.wait_for(lock, kRegionWaitLogInterval, [&] {
+            it = regions_.find(address);
+            return it == regions_.end() || it->second.active == 0;
+        })) {
+            LOG(WARNING) << "Device relay still waits for " << it->second.active
+                         << " request(s) on the region at " << base
+                         << " before it can be removed";
+        }
+        if (it != regions_.end()) regions_.erase(it);
     }
 
     void setPeerResolver(PeerResolver resolver) {
@@ -1083,12 +1098,63 @@ class DeviceRelay::Impl {
         fence_pool_.reset();
     }
 
-    bool inRegion(uint64_t address, uint64_t length) const {
+    // Host memory peers may use, and how many requests do right now.
+    struct Region {
+        uint64_t bytes = 0;
+        size_t active = 0;
+        // removeRegion is waiting: no request may start on it any more.
+        bool closing = false;
+    };
+
+    // The regions one request uses. They stay until this goes away.
+    class RegionUse {
+       public:
+        explicit RegionUse(Impl& relay) : relay_(relay) {}
+        RegionUse(const RegionUse&) = delete;
+        RegionUse& operator=(const RegionUse&) = delete;
+        ~RegionUse() {
+            if (used_.empty()) return;
+            {
+                std::lock_guard<std::mutex> lock(relay_.regions_mutex_);
+                for (Region* region : used_) --region->active;
+            }
+            relay_.regions_cv_.notify_all();
+        }
+
+        // Whether every range lies in a region that is not being removed.
+        // Called once; takes nothing when it fails.
+        bool acquire(const std::vector<Range>& ranges) {
+            std::lock_guard<std::mutex> lock(relay_.regions_mutex_);
+            for (const auto& range : ranges) {
+                Region* region = relay_.findRegion(range.address, range.length);
+                if (!region) {
+                    for (Region* taken : used_) --taken->active;
+                    used_.clear();
+                    return false;
+                }
+                if (std::find(used_.begin(), used_.end(), region) !=
+                    used_.end())
+                    continue;
+                used_.push_back(region);
+                ++region->active;
+            }
+            return true;
+        }
+
+       private:
+        Impl& relay_;
+        std::vector<Region*> used_;
+    };
+
+    // The caller holds regions_mutex_.
+    Region* findRegion(uint64_t address, uint64_t length) {
         auto it = regions_.upper_bound(address);
-        if (it == regions_.begin()) return false;
+        if (length == 0 || it == regions_.begin()) return nullptr;
         --it;
-        return length <= it->second &&
-               address - it->first <= it->second - length;
+        Region& region = it->second;
+        const bool inside = length <= region.bytes &&
+                            address - it->first <= region.bytes - length;
+        return inside && !region.closing ? &region : nullptr;
     }
 
     // Copies the pieces between this client's slot and their local memory:
@@ -1239,19 +1305,19 @@ class DeviceRelay::Impl {
     }
 
     Response serve(const Request& request, relay_phase_trace::Owner& trace) {
-        // Shared for the whole request: removeRegion waits for it.
-        std::shared_lock regions(regions_mutex_, std::defer_lock);
-        {
+        // Held for the whole request: removeRegion waits for it.
+        RegionUse regions(*this);
+        const bool in_regions = [&] {
             relay_phase_trace::Timer timer(
                 trace.enabled ? &trace.regions_lock_ns : nullptr);
-            regions.lock();
-        }
+            return regions.acquire(request.ranges);
+        }();
+        if (!in_regions)
+            return {false, "range outside the mounted host segments"};
         {
             relay_phase_trace::Timer timer(
                 trace.enabled ? &trace.validate_lookup_ns : nullptr);
             for (const auto& range : request.ranges) {
-                if (range.length == 0 || !inRegion(range.address, range.length))
-                    return {false, "range outside the mounted host segments"};
                 if (range.staging_offset > UINT64_MAX - request.staging_address)
                     return {false, "bad staging offset"};
             }
@@ -2041,8 +2107,10 @@ class DeviceRelay::Impl {
     SlotPool outbound_;
     SlotPool inbound_;
 
-    mutable std::shared_mutex regions_mutex_;
-    std::map<uint64_t, uint64_t> regions_;
+    static constexpr std::chrono::seconds kRegionWaitLogInterval{10};
+    std::mutex regions_mutex_;
+    std::condition_variable regions_cv_;
+    std::map<uint64_t, Region> regions_;
 
     std::mutex requests_mutex_;
     std::condition_variable requests_cv_;

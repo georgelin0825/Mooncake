@@ -306,7 +306,8 @@ class DeviceRelay {
     void stop();
 
     // Host memory peers may read and write through the relay. removeRegion
-    // returns once no request is using the region.
+    // turns requests for the region away and returns once none is using it;
+    // requests for other regions go on.
     void addRegion(void* base, size_t bytes);
     void removeRegion(void* base);
 

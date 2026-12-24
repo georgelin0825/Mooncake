@@ -471,6 +471,91 @@ TEST_F(DeviceRelayTest, RemovedRegionIsNoLongerServed) {
     EXPECT_EQ(back, std::vector<char>(4096, 1));
 }
 
+// Removing a region waits for the requests that use it and for no others:
+// a second region under traffic that never lets up does not hold it up, and
+// goes on being served.
+TEST_F(DeviceRelayTest, RemovingARegionIgnoresTrafficOnOthers) {
+    start();
+    auto extra = std::make_unique<char[]>(kSlot);
+    owner.relay->addRegion(extra.get(), kSlot);
+
+    // Hold a request on the first region for as long as the test likes.
+    auto data = pattern(4096, 90);
+    owner.staging->held_copy_out = owner.region;
+    owner.staging->close();
+    auto held = requester.relay->submit(
+        {{owner.name, data.data(), remote(0), data.size()}},
+        TransferRequest::WRITE, countingFallback());
+    ASSERT_TRUE(held);
+    ASSERT_TRUE(owner.staging->waitForCopies(1));
+
+    auto removed = std::async(std::launch::async,
+                              [&] { owner.relay->removeRegion(extra.get()); });
+    EXPECT_EQ(removed.wait_for(std::chrono::seconds(10)),
+              std::future_status::ready);
+    // The first region is served while and after the other goes.
+    EXPECT_EQ(run({{owner.name, data.data(), remote(8192), data.size()}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(fallbacks, 0);
+    owner.staging->open();
+    removed.wait();
+    EXPECT_EQ(TransferFuture(held).get(), ErrorCode::OK);
+}
+
+TEST_F(DeviceRelayTest, RemovingARegionWaitsForItsRequestAndTakesNoMore) {
+    start();
+    auto data = pattern(4096, 91);
+    owner.staging->held_copy_out = owner.region;
+    owner.staging->close();
+    // Two ranges of one region: counted once, given back once.
+    auto held = requester.relay->submit(
+        {{owner.name, data.data(), remote(0), 2048},
+         {owner.name, data.data() + 2048, remote(2048), 2048}},
+        TransferRequest::WRITE, countingFallback());
+    ASSERT_TRUE(held);
+    ASSERT_TRUE(owner.staging->waitForCopies(1));
+
+    auto removed = std::async(std::launch::async,
+                              [&] { owner.relay->removeRegion(owner.region); });
+    EXPECT_EQ(removed.wait_for(std::chrono::milliseconds(300)),
+              std::future_status::timeout);
+    // Turned away while the removal waits.
+    EXPECT_EQ(run({{owner.name, data.data(), remote(8192), data.size()}},
+                  TransferRequest::WRITE, ErrorCode::TRANSFER_FAIL),
+              ErrorCode::TRANSFER_FAIL);
+    EXPECT_EQ(fallbacks, 1);
+    EXPECT_EQ(removed.wait_for(std::chrono::seconds(0)),
+              std::future_status::timeout);
+
+    owner.staging->open();
+    EXPECT_EQ(removed.wait_for(std::chrono::seconds(10)),
+              std::future_status::ready);
+    EXPECT_EQ(TransferFuture(held).get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), data.size()), 0);
+}
+
+// A request that names a good range and a bad one leaves no count behind.
+TEST_F(DeviceRelayTest, RejectedRequestDoesNotHoldARegion) {
+    start();
+    auto data = pattern(4096, 92);
+    EXPECT_EQ(run({{owner.name, data.data(), remote(0), 2048},
+                   {owner.name, data.data() + 2048, remote(kRegion), 2048}},
+                  TransferRequest::WRITE, ErrorCode::TRANSFER_FAIL),
+              ErrorCode::TRANSFER_FAIL);
+    auto removed = std::async(std::launch::async,
+                              [&] { owner.relay->removeRegion(owner.region); });
+    ASSERT_EQ(removed.wait_for(std::chrono::seconds(10)),
+              std::future_status::ready);
+    // And a region can come back at the same address.
+    owner.relay->addRegion(owner.region, kRegion);
+    connect(requester, owner);
+    EXPECT_EQ(run({{owner.name, data.data(), remote(0), data.size()}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(fallbacks, 1);
+}
+
 TEST_F(DeviceRelayTest, FailedStagingCopyFallsBack) {
     start();
     auto data = pattern(4096, 5);
