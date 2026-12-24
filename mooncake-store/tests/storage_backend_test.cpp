@@ -6095,23 +6095,6 @@ TEST_F(StorageBackendTest,
         return ErrorCode::OK;
     };
 
-    // Pre-populate with distinct-per-key data so a re-issued offset
-    // is detectable: if key_i's extent is handed to a new key and the
-    // reader still reads from it, read_buf[0] won't match 'A' + i%26.
-    std::vector<std::unique_ptr<char[]>> buffers;
-    const int kNumKeys = 30;
-    for (int i = 0; i < kNumKeys; ++i) {
-        std::string key = "ckey_" + std::to_string(i);
-        std::string val(100, static_cast<char>('A' + (i % 26)));
-        auto batch = MakeSingleKeyBatch(key, val, buffers);
-        storage_backend.BatchOffload(batch, complete_handler);
-    }
-    // Confirm pre-populated keys exist before the stress phase.
-    for (int i = 0; i < std::min(kNumKeys, 5); ++i) {
-        EXPECT_TRUE(storage_backend.IsExist("ckey_" + std::to_string(i))
-                        .value_or(false));
-    }
-
     // Eviction handler that tracks victim keys so we can assert post-hoc.
     std::vector<std::string> all_evicted;
     std::mutex evict_mtx;
@@ -6121,6 +6104,24 @@ TEST_F(StorageBackendTest,
         for (const auto& k : keys) all_evicted.push_back(k);
         return tl::expected<void, ErrorCode>{};
     };
+
+    // Pre-populate with distinct-per-key data so a re-issued offset
+    // is detectable: if key_i's extent is handed to a new key and the
+    // reader still reads from it, read_buf[0] won't match 'A' + i%26.
+    std::vector<std::unique_ptr<char[]>> buffers;
+    const int kNumKeys = 30;
+    for (int i = 0; i < kNumKeys; ++i) {
+        std::string key = "ckey_" + std::to_string(i);
+        std::string val(100, static_cast<char>('A' + (i % 26)));
+        auto batch = MakeSingleKeyBatch(key, val, buffers);
+        // With the handler, so the keys are indexed and can be victims.
+        storage_backend.BatchOffload(batch, complete_handler, eviction_handler);
+    }
+    // Confirm pre-populated keys exist before the stress phase.
+    for (int i = 0; i < std::min(kNumKeys, 5); ++i) {
+        EXPECT_TRUE(storage_backend.IsExist("ckey_" + std::to_string(i))
+                        .value_or(false));
+    }
 
     std::atomic<bool> stop{false};
     std::atomic<int> read_errors{0};
@@ -6148,6 +6149,13 @@ TEST_F(StorageBackendTest,
     });
 
     std::thread writer([&]() {
+        // The reader may not have been scheduled yet.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (read_success == 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
         for (int i = kNumKeys; i < kNumKeys + 50 && !stop; ++i) {
             std::string key = "newkey_" + std::to_string(i);
             std::string val(100, 'Z');
