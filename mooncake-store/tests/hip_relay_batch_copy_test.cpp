@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace mooncake::store::device_relay_detail {
@@ -106,6 +107,29 @@ class FakeHipRuntime {
     }
     bool Alive() const { return alive; }
     bool UseBatch() const { return use_batch; }
+    bool D2DNoCU() const { return d2d_nocu; }
+    RelayPointerKind ClassifyPointer(const void* ptr) {
+        std::lock_guard lock(mutex_);
+        ++classify_calls_;
+        auto it = kinds.find(ptr);
+        return it == kinds.end() ? RelayPointerKind::kUnknown : it->second;
+    }
+    hipError_t CopyAsyncNoCU(void* dst, const void* src, size_t size,
+                             hipStream_t stream) {
+        {
+            std::lock_guard lock(mutex_);
+            copy_streams_.push_back(stream);
+        }
+        Add("nocu " + std::to_string(size));
+        if (fail == "async") return hipErrorInvalidValue;
+        if (++async_calls_ == async_fail_at) return hipErrorInvalidValue;
+        SubmitCopy(dst, src, size);
+        return hipSuccess;
+    }
+    size_t ClassifyCalls() {
+        std::lock_guard lock(mutex_);
+        return classify_calls_;
+    }
     std::vector<hipStream_t> CopyStreams() {
         std::lock_guard lock(mutex_);
         return copy_streams_;
@@ -172,6 +196,8 @@ class FakeHipRuntime {
     bool alive = true;
     bool use_batch = true;
     size_t async_fail_at = 0;  // 1-based CopyAsync call to refuse; 0: none
+    bool d2d_nocu = false;
+    std::unordered_map<const void*, RelayPointerKind> kinds;
     int64_t trace_threshold_ms = -1;
     uint64_t trace_sample_period = 0;
     int64_t sync_cost_ns = 0;
@@ -199,6 +225,7 @@ class FakeHipRuntime {
     size_t permits_ = 0;
     size_t async_calls_ = 0;
     std::vector<hipStream_t> copy_streams_;
+    size_t classify_calls_ = 0;
     int64_t clock_ns_ = 0;
     size_t clock_reads_ = 0;
     std::vector<RelayCopyTrace> traces_;
@@ -1268,6 +1295,149 @@ TEST(HipRelayTraceSampleTest, AsciiWhitespaceAndSignsAreRejected) {
         const std::string trailing = std::string("2") + space;
         EXPECT_EQ(RelayTraceSamplePeriod(trailing.c_str()), 0u);
     }
+}
+
+TEST(HipRelayD2DNoCUTest, FlagParsesLikeAnOptIn) {
+    EXPECT_FALSE(RelayUseD2DNoCU(nullptr));
+    EXPECT_FALSE(RelayUseD2DNoCU(""));
+    EXPECT_FALSE(RelayUseD2DNoCU("0"));
+    EXPECT_TRUE(RelayUseD2DNoCU("1"));
+    EXPECT_TRUE(RelayUseD2DNoCU("on"));
+}
+
+TEST(HipRelayD2DNoCUTest, OnlyDeviceToDeviceQualifies) {
+    using K = RelayPointerKind;
+    EXPECT_TRUE(RelayPieceUsesNoCU(K::kDevice, K::kDevice));
+    for (K a : {K::kUnknown, K::kHost, K::kDevice})
+        for (K b : {K::kUnknown, K::kHost})
+            EXPECT_FALSE(RelayPieceUsesNoCU(a, b));
+    EXPECT_FALSE(RelayPieceUsesNoCU(K::kHost, K::kDevice));
+    EXPECT_FALSE(RelayPieceUsesNoCU(K::kUnknown, K::kDevice));
+}
+
+class HipRelayD2DNoCUCopyTest : public HipRelayBatchCopyTest {
+   protected:
+    void MarkDevice(const void* p) { runtime.kinds[p] = RelayPointerKind::kDevice; }
+    void MarkHost(const void* p) { runtime.kinds[p] = RelayPointerKind::kHost; }
+    std::vector<std::string> Baseline(bool batch) {
+        FakeHipRuntime plain;
+        plain.use_batch = batch;
+        char src[4] = {'t', 'e', 's', 't'};
+        char dst[4] = {};
+        Copier copier(plain);
+        EXPECT_TRUE(copier.Copy(
+            1, std::vector<Piece>(3, Piece{dst, src, sizeof(src)})));
+        return plain.Events();
+    }
+};
+
+TEST_F(HipRelayD2DNoCUCopyTest, FlagOffKeepsTheCallSequenceAndNeverClassifies) {
+    runtime.use_batch = false;
+    MarkDevice(destination);
+    MarkDevice(source);
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.Copy(1, Pieces()));
+    EXPECT_EQ(runtime.Events(), Baseline(false));
+    EXPECT_EQ(runtime.ClassifyCalls(), 0u);
+    EXPECT_EQ(std::memcmp(destination, source, sizeof(source)), 0);
+}
+
+TEST_F(HipRelayD2DNoCUCopyTest, BatchingKeepsItsPathWithTheFlagOn) {
+    runtime.use_batch = true;
+    runtime.d2d_nocu = true;
+    MarkDevice(destination);
+    MarkDevice(source);
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.Copy(1, Pieces()));
+    EXPECT_EQ(runtime.Events(), Baseline(true));
+    EXPECT_EQ(runtime.ClassifyCalls(), 0u);
+}
+
+TEST_F(HipRelayD2DNoCUCopyTest, DeviceToDevicePiecesUseNoCUOnTheSameStream) {
+    runtime.use_batch = false;
+    runtime.d2d_nocu = true;
+    MarkDevice(destination);
+    MarkDevice(source);
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.Copy(1, Pieces()));
+    EXPECT_EQ(
+        runtime.Events(),
+        (Events{"device 1", "stream " + std::to_string(hipStreamNonBlocking),
+                "event " + std::to_string(hipEventDisableTiming), "record null",
+                "wait 0", "nocu 4", "nocu 4", "nocu 4", "sync"}));
+    const auto streams = runtime.CopyStreams();
+    ASSERT_EQ(streams.size(), 3u);
+    EXPECT_EQ(streams[0], streams[1]);
+    EXPECT_EQ(streams[1], streams[2]);
+    EXPECT_EQ(std::memcmp(destination, source, sizeof(source)), 0);
+}
+
+TEST_F(HipRelayD2DNoCUCopyTest, MixedPiecesChooseEachKindInOrder) {
+    runtime.use_batch = false;
+    runtime.d2d_nocu = true;
+    char host_src[4] = {'h', 'o', 's', 't'};
+    char unknown_dst[4] = {};
+    MarkDevice(destination);
+    MarkDevice(source);
+    MarkHost(host_src);
+    std::vector<Piece> pieces = {{destination, source, 4},
+                                 {destination, host_src, 3},
+                                 {unknown_dst, source, 2},
+                                 {destination, source, 1}};
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.Copy(0, pieces));
+    const auto events = runtime.Events();
+    std::vector<std::string> copies;
+    for (const auto& e : events)
+        if (e.rfind("nocu", 0) == 0 || e.rfind("async", 0) == 0)
+            copies.push_back(e);
+    EXPECT_EQ(copies,
+              (Events{"nocu 4", "async 3", "async 2", "nocu 1"}));
+    EXPECT_EQ(runtime.ClassifyCalls(), 8u);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 1);
+}
+
+TEST_F(HipRelayD2DNoCUCopyTest, UnknownPointersFallBackToTheDefaultKind) {
+    runtime.use_batch = false;
+    runtime.d2d_nocu = true;  // nothing marked: every query is unknown
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.Copy(0, Pieces()));
+    const auto events = runtime.Events();
+    EXPECT_EQ(std::count(events.begin(), events.end(), "async 4"), 3);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "nocu 4"), 0);
+}
+
+TEST_F(HipRelayD2DNoCUCopyTest, RefusedNoCUPieceDrainsPrefixWithoutRetry) {
+    runtime.use_batch = false;
+    runtime.d2d_nocu = true;
+    runtime.defer_payload = true;
+    runtime.async_fail_at = 2;
+    MarkDevice(destination);
+    MarkDevice(source);
+    Copier copier(runtime);
+    EXPECT_FALSE(copier.Copy(0, Pieces(3)));
+    const auto events = runtime.Events();
+    EXPECT_EQ(std::count(events.begin(), events.end(), "nocu 4"), 2);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 1);
+    EXPECT_EQ(events.back(), "sync");
+    EXPECT_EQ(runtime.PendingCopies(), 0u);
+}
+
+TEST_F(HipRelayD2DNoCUCopyTest, TraceCountsNoCUPieces) {
+    runtime.use_batch = false;
+    runtime.d2d_nocu = true;
+    runtime.trace_threshold_ms = 0;
+    char host_src[4] = {'h', 'o', 's', 't'};
+    MarkDevice(destination);
+    MarkDevice(source);
+    MarkHost(host_src);
+    std::vector<Piece> pieces = {{destination, source, 4},
+                                 {destination, host_src, 4}};
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.Copy(0, pieces));
+    ASSERT_EQ(runtime.Traces().size(), 1u);
+    EXPECT_EQ(runtime.Traces()[0].nocu_pieces, 1u);
+    EXPECT_EQ(runtime.Traces()[0].enqueue_calls, 2u);
 }
 
 }  // namespace

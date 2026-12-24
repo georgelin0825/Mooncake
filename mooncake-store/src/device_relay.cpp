@@ -320,6 +320,52 @@ class HipRelayBatchRuntime {
                          hipStream_t stream) {
         return hipMemcpyAsync(dst, src, size, hipMemcpyDefault, stream);
     }
+    // Only called for pieces both of whose ends are device memory, with
+    // MC_RELAY_D2D_NOCU on; without the header kind it stays the default.
+    hipError_t CopyAsyncNoCU(void* dst, const void* src, size_t size,
+                             hipStream_t stream) {
+#if defined(MC_HIP_HAS_MEMCPY_D2D_NOCU)
+        return hipMemcpyAsync(dst, src, size, hipMemcpyDeviceToDeviceNoCU,
+                              stream);
+#else
+        return hipMemcpyAsync(dst, src, size, hipMemcpyDefault, stream);
+#endif
+    }
+    // MC_RELAY_D2D_NOCU, read once per process.
+    bool D2DNoCU() const {
+        static const bool on = [] {
+            const bool requested = device_relay_detail::RelayUseD2DNoCU(
+                std::getenv("MC_RELAY_D2D_NOCU"));
+#if !defined(MC_HIP_HAS_MEMCPY_D2D_NOCU)
+            if (requested)
+                LOG(WARNING) << "MC_RELAY_D2D_NOCU is set but the HIP headers "
+                                "lack hipMemcpyDeviceToDeviceNoCU; relay "
+                                "copies keep the default kind";
+            return false;
+#else
+            if (requested)
+                LOG(INFO) << "HIP relay: device-to-device pieces use "
+                             "hipMemcpyDeviceToDeviceNoCU (MC_RELAY_D2D_NOCU)";
+            return requested;
+#endif
+        }();
+        return on;
+    }
+    // Host, device, or unknown (failed query, managed or other memory). A
+    // failed query clears only the error it set.
+    device_relay_detail::RelayPointerKind ClassifyPointer(const void* ptr) {
+        hipPointerAttribute_t attr = {};
+        if (hipPointerGetAttributes(&attr, ptr) != hipSuccess) {
+            (void)hipGetLastError();
+            return device_relay_detail::RelayPointerKind::kUnknown;
+        }
+        if (attr.isManaged) return device_relay_detail::RelayPointerKind::kUnknown;
+        if (attr.type == hipMemoryTypeDevice)
+            return device_relay_detail::RelayPointerKind::kDevice;
+        if (attr.type == hipMemoryTypeHost)
+            return device_relay_detail::RelayPointerKind::kHost;
+        return device_relay_detail::RelayPointerKind::kUnknown;
+    }
     hipError_t CopyBatch(void** dsts, void** srcs, size_t* sizes, size_t count,
                          size_t* failed, hipStream_t stream) {
         return hipMemcpyBatchAsync(dsts, srcs, sizes, count, nullptr, nullptr,
@@ -378,6 +424,7 @@ class HipRelayBatchRuntime {
                      << " write=" << t.context.write << " device=" << t.device
                      << " batch=" << t.batch << " ok=" << t.ok
                      << " skip_producer_event=" << t.skip_producer_event
+                     << " nocu_pieces=" << t.nocu_pieces
                      << " owner_ready_effective=" << t.owner_ready_effective
                      << " pieces=" << t.pieces << " bytes=" << t.bytes
                      << " bytes_overflow=" << t.bytes_overflow
