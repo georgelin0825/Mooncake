@@ -8,7 +8,7 @@ namespace mooncake {
 enum class OffsetEvictionPolicy {
     NONE,  // No eviction
     FIFO,  // Evict oldest key first (by insertion order)
-    LRU,   // Approximate LRU via cross-shard sampling (phase 2)
+    LRU,   // Evict the key written or read longest ago (approximate)
 };
 
 enum class OffsetPersistMode {
@@ -43,6 +43,12 @@ struct OffsetAllocatorBackendConfig {
     // Must be <= UINT32_MAX (OffsetAllocator::create takes uint32
     // max_capacity).
     int64_t max_capacity_nodes = 0;
+
+    // Count what the allocator takes for a record (its size rounded up to an
+    // allocation bin) toward the byte watermarks and limits, instead of the
+    // record's own size. With the latter the arena can be full while usage
+    // still reads a few percent under the watermark.
+    bool account_allocated_size = false;
 
     bool Validate() const;
 

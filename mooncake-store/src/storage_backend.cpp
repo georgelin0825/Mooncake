@@ -5699,24 +5699,26 @@ void OffsetAllocatorStorageBackend::RebuildShardMapsFromAllocator(
                       << ") replaces older record at "
                       << existing->second.offset << " (seq "
                       << existing->second.fifo_seq << ")";
+            const uint64_t charged = ChargedSize(record_size);
             const int64_t size_delta =
-                static_cast<int64_t>(record_size) -
-                static_cast<int64_t>(existing->second.total_size);
+                static_cast<int64_t>(charged) -
+                static_cast<int64_t>(existing->second.charged_size);
             existing->second =
                 ObjectEntry(real_offset, static_cast<uint32_t>(record_size),
                             header.value_len, std::move(allocation_ptr),
-                            /*fifo_seq=*/header.seq);
+                            /*fifo_seq=*/header.seq, charged);
             total_size_.fetch_add(size_delta, std::memory_order_relaxed);
             ++rebuilt;
             return;
         }
 
+        const uint64_t charged = ChargedSize(record_size);
         shard_map.emplace(
             key, ObjectEntry(real_offset, static_cast<uint32_t>(record_size),
                              header.value_len, std::move(allocation_ptr),
-                             /*fifo_seq=*/header.seq));
+                             /*fifo_seq=*/header.seq, charged));
 
-        total_size_.fetch_add(static_cast<int64_t>(record_size),
+        total_size_.fetch_add(static_cast<int64_t>(charged),
                               std::memory_order_relaxed);
         total_keys_.fetch_add(1, std::memory_order_relaxed);
         ++rebuilt;
@@ -5794,7 +5796,7 @@ void OffsetAllocatorStorageBackend::RestoreAndRepairFifoIndex(
             auto it = shards_[shard_idx].map.find(key);
             if (it != shards_[shard_idx].map.end()) {
                 total_size_.fetch_sub(
-                    static_cast<int64_t>(it->second.total_size),
+                    static_cast<int64_t>(it->second.charged_size),
                     std::memory_order_relaxed);
                 total_keys_.fetch_sub(1, std::memory_order_relaxed);
                 fifo_index_.erase(it->second.fifo_seq);
@@ -5992,6 +5994,50 @@ OffsetAllocatorStorageBackend::TryRecoverFromMetadata() {
     }
 }
 
+uint64_t OffsetAllocatorStorageBackend::ChargedSize(
+    uint64_t record_size) const {
+    if (!cfg_.account_allocated_size) return record_size;
+    const uint64_t allocated =
+        allocator_->normalizedAllocationSize(record_size);
+    // 0: no bin holds it, so it is never stored.
+    return allocated != 0 ? allocated : record_size;
+}
+
+bool OffsetAllocatorStorageBackend::NeedsTouch(const ObjectEntry& entry) const {
+    const uint64_t age =
+        insert_seq_.load(std::memory_order_relaxed) - entry.fifo_seq;
+    const auto keys = static_cast<uint64_t>(
+        std::max<int64_t>(0, total_keys_.load(std::memory_order_relaxed)));
+    return age > std::max<uint64_t>(1, keys / kTouchAgeDivisor);
+}
+
+void OffsetAllocatorStorageBackend::TouchKeys(
+    const std::vector<std::string>& keys) {
+    if (cfg_.eviction_policy != OffsetEvictionPolicy::LRU || keys.empty()) {
+        return;
+    }
+    // The new slots take numbers from insert_seq_, as writes do. Recovery
+    // tells torn records by the seq in their header, which stays, against the
+    // checkpoint's insert_seq, which only grows.
+    MutexLocker ev(&eviction_mutex_);
+    for (const auto& key : keys) {
+        auto& shard = shards_[ShardForKey(key)];
+        SharedMutexLocker lock(&shard.mutex);
+        auto it = shard.map.find(key);
+        // Gone since it was read, or written without an eviction handler and
+        // so never indexed.
+        if (it == shard.map.end() || !NeedsTouch(it->second)) continue;
+        auto slot = fifo_index_.find(it->second.fifo_seq);
+        if (slot == fifo_index_.end() || slot->second != key) continue;
+        fifo_index_.erase(slot);
+        const uint64_t seq =
+            insert_seq_.fetch_add(1, std::memory_order_relaxed);
+        it->second.fifo_seq = seq;
+        fifo_index_.emplace_hint(fifo_index_.end(), seq, key);
+        metadata_dirty_.store(true, std::memory_order_relaxed);
+    }
+}
+
 void OffsetAllocatorStorageBackend::EvictToMakeRoom(
     int64_t required_bytes, size_t min_victims,
     const std::unordered_set<std::string>& batch_keys,
@@ -6050,10 +6096,10 @@ void OffsetAllocatorStorageBackend::EvictToMakeRoom(
             // Precondition: single heartbeat_thread_ serialises offload;
             // if concurrent offload is added, these must be re-evaluated.
             DCHECK_GE(total_size_.load(std::memory_order_relaxed),
-                      it->second.total_size);
+                      static_cast<int64_t>(it->second.charged_size));
             DCHECK_GE(total_keys_.load(std::memory_order_relaxed), 1);
             out_pending.objects.emplace_back(vkey, it->second);
-            total_size_.fetch_sub(it->second.total_size,
+            total_size_.fetch_sub(it->second.charged_size,
                                   std::memory_order_relaxed);
             total_keys_.fetch_sub(1, std::memory_order_relaxed);
             shard.map.erase(it);
@@ -6077,15 +6123,16 @@ void OffsetAllocatorStorageBackend::RestorePreparedEviction(
     MutexLocker ev(&eviction_mutex_);
 
     for (auto& [key, entry] : pending.objects) {
-        const uint32_t restored_size = entry.total_size;
+        const uint64_t restored_size = entry.charged_size;
         const uint64_t restored_seq = entry.fifo_seq;
         auto& shard = shards_[ShardForKey(key)];
         SharedMutexLocker lk(&shard.mutex);
 
         // BatchOffload's single-writer precondition guarantees that no writer
         // can recreate this key or consume its FIFO sequence while the
-        // eviction notification is in flight. Readers do not mutate either
-        // index, so both entries must still be absent here.
+        // eviction notification is in flight. An LRU read refiles only keys
+        // still in the map, under numbers never used before, so both entries
+        // must still be absent here.
         const bool map_inserted =
             shard.map.emplace(key, std::move(entry)).second;
         CHECK(map_inserted) << "Failed to restore evicted key: " << key;
@@ -6208,7 +6255,8 @@ OffsetAllocatorStorageBackend::RollbackStreamWrite(const std::string& key) {
             fdatasync(fd.get()) != 0) {
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }
-        total_size_.fetch_sub(it->second.total_size, std::memory_order_relaxed);
+        total_size_.fetch_sub(it->second.charged_size,
+                              std::memory_order_relaxed);
         total_keys_.fetch_sub(1, std::memory_order_relaxed);
         fifo_index_.erase(it->second.fifo_seq);
         shard.map.erase(it);
@@ -6363,16 +6411,18 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
         }
         header.WriteTo(hdr_buf);
 
+        const uint64_t charged_size = ChargedSize(record_size);
+
         // ---- (A) Proactive eviction (watermark-driven) ----
         if (eviction_on) {
             int64_t cur_size = total_size_.load(std::memory_order_relaxed);
             int64_t cur_keys = total_keys_.load(std::memory_order_relaxed);
-            bool over_bytes = (cur_size + static_cast<int64_t>(record_size) >
+            bool over_bytes = (cur_size + static_cast<int64_t>(charged_size) >
                                high_watermark_bytes_);
             bool over_keys = (cur_keys > high_watermark_keys_);
             if (over_bytes || over_keys) {
                 size_t min_v = over_keys ? cfg_.fallback_evict_batch : 0;
-                EvictToMakeRoom(static_cast<int64_t>(record_size), min_v,
+                EvictToMakeRoom(static_cast<int64_t>(charged_size), min_v,
                                 batch_keys, pending_eviction);
             }
         }
@@ -6404,7 +6454,7 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
 
             while (!allocation.has_value() &&
                    fallback_total_evicted < kMaxFallbackEvicted) {
-                EvictToMakeRoom(static_cast<int64_t>(record_size),
+                EvictToMakeRoom(static_cast<int64_t>(charged_size),
                                 cfg_.fallback_evict_batch, batch_keys,
                                 pending_eviction);
                 size_t evicted_this_turn = pending_eviction.objects.size();
@@ -6422,6 +6472,10 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                 uint64_t now_largest =
                     allocator_->get_metrics().largest_free_region_;
                 if (evicted_this_turn == 0) break;  // no victims at all
+                // The freed extents may hold the record without making the
+                // largest free region any larger.
+                allocation = allocator_->allocate(record_size);
+                if (allocation.has_value()) break;
                 // Stop if the largest free region did not grow at all.
                 // Using `prev_largest` (rather than `prev_largest +
                 // record_size / 2`) allows gradual coalescence when
@@ -6430,7 +6484,6 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                 // bounds total eviction per key.
                 if (now_largest <= prev_largest) break;
                 prev_largest = now_largest;
-                allocation = allocator_->allocate(record_size);
             }
         }
 
@@ -6541,7 +6594,7 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
             SharedMutexLocker shard_lock(&shard.mutex);
 
             auto it = shard.map.find(key);
-            int64_t size_delta = static_cast<int64_t>(record_size);
+            int64_t size_delta = static_cast<int64_t>(charged_size);
             bool is_new_key = (it == shard.map.end());
             // Stamped before the disk write; the record on disk carries
             // the same seq so recovery can order writes against the
@@ -6549,13 +6602,14 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
             const uint64_t seq = record_seq;
 
             if (!is_new_key) {
-                size_delta -= static_cast<int64_t>(it->second.total_size);
+                size_delta -= static_cast<int64_t>(it->second.charged_size);
                 if (eviction_on) fifo_index_.erase(it->second.fifo_seq);
             }
 
             shard.map.insert_or_assign(
                 key, ObjectEntry(offset, static_cast<uint32_t>(record_size),
-                                 value_size, std::move(allocation_ptr), seq));
+                                 value_size, std::move(allocation_ptr), seq,
+                                 charged_size));
             metadata_dirty_.store(true, std::memory_order_relaxed);
             if (eviction_on) fifo_index_.emplace(seq, key);
 
@@ -6960,6 +7014,9 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadOffsetValues(
     // No locks held during actual disk I/O
     std::vector<ReadPlan> read_plans;
     read_plans.reserve(spans.size());
+    // LRU: the keys read that have aged enough to move to the young end.
+    const bool lru = cfg_.eviction_policy == OffsetEvictionPolicy::LRU;
+    std::vector<std::string> aged;
 
     for (const auto& [key, span] : spans) {
         const Slice& dest_slice = span.slice;
@@ -7000,6 +7057,8 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadOffsetValues(
             ReadPlan{key, entry.offset, entry.value_size, span.offset,
                      entry.allocation,  // shared_ptr copy, increments refcount
                      dest_slice, data_file_});
+
+        if (lru && NeedsTouch(entry)) aged.push_back(key);
 
         // Lock released here; allocation + data_file stay alive via shared_ptr
     }
@@ -7053,6 +7112,7 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadOffsetValues(
     for (const auto& plan : read_plans) {
         spans.at(plan.key).slice.ptr = plan.dest_slice.ptr;
     }
+    TouchKeys(aged);
 
     // read_plans destructor releases all AllocationPtr references
     // Physical extents freed only when last reference drops

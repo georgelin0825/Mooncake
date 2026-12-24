@@ -1679,6 +1679,12 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
         return eviction_skips_.load(std::memory_order_relaxed);
     }
 
+    // Under LRU, marks `keys` as just used, as a read of them does: a caller
+    // that serves them from elsewhere keeps them from aging out. Keys not
+    // stored are skipped, and so are those too young for it to matter
+    // (kTouchAgeDivisor). No-op under the other policies.
+    void TouchKeys(const std::vector<std::string>& keys);
+
     void RemoveAll() override;
 
     // On-disk record layout v3 (single definition, shared by the write,
@@ -1895,15 +1901,21 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
         // Monotonic insertion sequence number. Points back to the slot in
         // fifo_index_ (seq -> key). Used during eviction to detect stale
         // index entries (lazy-repair) and to remove old slots on overwrite.
+        // Under LRU a read moves the key to a new slot, so this is then no
+        // longer the seq in the record's header.
         uint64_t fifo_seq = 0;
 
+        // What the record adds to total_size_ (see ChargedSize).
+        uint64_t charged_size;
+
         ObjectEntry(uint64_t off, uint32_t total, uint32_t val,
-                    AllocationPtr alloc_ptr, uint64_t seq = 0)
+                    AllocationPtr alloc_ptr, uint64_t seq, uint64_t charged)
             : offset(off),
               total_size(total),
               value_size(val),
               allocation(std::move(alloc_ptr)),
-              fifo_seq(seq) {}
+              fifo_seq(seq),
+              charged_size(charged) {}
     };
 
     // Keeps evicted metadata and allocation handles alive until the master
@@ -1911,6 +1923,12 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     struct PendingEviction {
         std::vector<std::pair<std::string, ObjectEntry>> objects;
     };
+
+    // Under LRU, a read moves a key to the young end only once it has aged by
+    // this share of the keys stored: a hot key does not take the eviction lock
+    // on every read, and the order stays exact to within that share.
+    static constexpr uint64_t kTouchAgeDivisor = 16;
+    bool NeedsTouch(const ObjectEntry& entry) const;
 
     // Returns full path to data file: {storage_path_}/kv_cache.data
     std::string GetDataFilePath() const;
@@ -1969,8 +1987,8 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // races)
     std::array<MetadataShard, kNumShards> shards_;
 
-    // Total bytes stored (headers + keys + values), updated atomically without
-    // locks
+    // Total bytes stored: the sum of ChargedSize over the records. Updated
+    // atomically without locks
     std::atomic<int64_t> total_size_{0};
 
     // Total number of keys, updated atomically (avoids locking all shards for
@@ -1988,7 +2006,8 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // any shard mutex (shards_[i].mutex) when both are held.
     mutable Mutex eviction_mutex_;
 
-    // Global FIFO index: insertion sequence number -> key.
+    // Global eviction index: sequence number -> key. FIFO: the number of the
+    // write. LRU: that of the last write or read.
     // begin() = oldest key, the default eviction victim.
     // Entries allowed to be stale; lazy-repair at eviction time.
     std::map<uint64_t, std::string> fifo_index_;
@@ -2003,6 +2022,10 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // Resolved watermark thresholds (key count), computed in Init().
     int64_t high_watermark_keys_ = 0;
     int64_t low_watermark_keys_ = 0;
+
+    // What a record of `record_size` bytes adds to total_size_: that size, or
+    // with account_allocated_size what the allocator takes for it.
+    uint64_t ChargedSize(uint64_t record_size) const;
 
     // Evict keys from the FIFO index until both byte and key-count watermarks
     // are satisfied (or until the eviction cap is reached). Allocations remain

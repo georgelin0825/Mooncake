@@ -46,6 +46,7 @@ struct OffsetAllocatorEnvironment {
     ScopedEnvVar persist_mode{"MOONCAKE_OFFSET_PERSIST_MODE"};
     ScopedEnvVar persist_interval{"MOONCAKE_OFFSET_PERSIST_INTERVAL_SECONDS"};
     ScopedEnvVar record_crc{"MOONCAKE_OFFSET_RECORD_CRC"};
+    ScopedEnvVar account_allocated{"MOONCAKE_OFFSET_ACCOUNT_ALLOCATED"};
 
     void SetAll(const char* value) {
         policy.Set(value);
@@ -76,6 +77,22 @@ void ExpectDefaultOffsetAllocatorConfig(
     EXPECT_EQ(config.persist_mode, OffsetPersistMode::kDisabled);
     EXPECT_EQ(config.persist_interval_seconds, 60);
     EXPECT_TRUE(config.enable_record_crc);
+    EXPECT_FALSE(config.account_allocated_size);
+}
+
+TEST(OffsetAllocatorBackendConfigTest, LruAndAllocatedAccountingAreOptIn) {
+    OffsetAllocatorEnvironment environment;
+    environment.policy.Set("LRU");
+    environment.account_allocated.Set("1");
+    auto config = OffsetAllocatorBackendConfig::FromEnvironment();
+    EXPECT_EQ(config.eviction_policy, OffsetEvictionPolicy::LRU);
+    EXPECT_TRUE(config.account_allocated_size);
+
+    environment.policy.Set("mru");
+    environment.account_allocated.Set("0");
+    config = OffsetAllocatorBackendConfig::FromEnvironment();
+    EXPECT_EQ(config.eviction_policy, OffsetEvictionPolicy::NONE);
+    EXPECT_FALSE(config.account_allocated_size);
 }
 
 class OffsetAllocatorEnvironmentTest : public ::testing::Test {

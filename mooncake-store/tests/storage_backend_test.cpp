@@ -5551,6 +5551,215 @@ TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_Eviction_FifoOrder) {
 
 //-----------------------------------------------------------------------------
 
+// Writes one-key batches to an offset backend and records what it evicts.
+class OffsetEvictionRig {
+   public:
+    OffsetEvictionRig(
+        const std::string& path, OffsetEvictionPolicy policy,
+        int64_t size_limit,
+        const std::function<void(OffsetAllocatorBackendConfig&)>& tune = {}) {
+        FileStorageConfig config;
+        config.storage_filepath = path;
+        config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+        config.total_size_limit = size_limit;
+        config.total_keys_limit = 100000;
+        OffsetAllocatorBackendConfig evict;
+        evict.eviction_policy = policy;
+        if (tune) tune(evict);
+        backend =
+            std::make_unique<OffsetAllocatorStorageBackend>(config, evict);
+        EXPECT_TRUE(backend->Init());
+    }
+
+    // False when the key was skipped or the call failed.
+    bool Write(const std::string& key, size_t size = 1000) {
+        std::vector<std::unique_ptr<char[]>> buffers;
+        auto batch = MakeSingleKeyBatch(key, Value(key, size), buffers);
+        auto written = backend->BatchOffload(
+            batch,
+            [](const std::vector<std::string>&,
+               std::vector<StorageObjectMetadata>&) { return ErrorCode::OK; },
+            [this](const std::vector<std::string>& keys)
+                -> tl::expected<void, ErrorCode> {
+                if (during_eviction) during_eviction();
+                if (refuse) return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                evicted.insert(evicted.end(), keys.begin(), keys.end());
+                return {};
+            });
+        return written.has_value() && *written == 1;
+    }
+
+    bool Read(const std::string& key, size_t size = 1000) {
+        std::string out(size, '\0');
+        std::unordered_map<std::string, Slice> slices{
+            {key, Slice{out.data(), size}}};
+        auto loaded = backend->BatchLoad(slices);
+        return loaded.has_value() && out == Value(key, size);
+    }
+
+    bool Has(const std::string& key) {
+        return backend->IsExist(key).value_or(false);
+    }
+
+    static std::string Value(const std::string& key, size_t size) {
+        std::string value;
+        while (value.size() < size) value += key + "|";
+        value.resize(size);
+        return value;
+    }
+
+    std::unique_ptr<OffsetAllocatorStorageBackend> backend;
+    std::vector<std::string> evicted;
+    std::function<void()> during_eviction;
+    bool refuse = false;
+};
+
+// Three 1 KB values fill a 20 KB arena (4 KB head each); the fourth evicts.
+TEST_F(StorageBackendTest, OffsetAllocatorLruKeepsWhatWasRead) {
+    for (const auto policy :
+         {OffsetEvictionPolicy::FIFO, OffsetEvictionPolicy::LRU}) {
+        const bool lru = policy == OffsetEvictionPolicy::LRU;
+        OffsetEvictionRig rig(data_path, policy, 20 * 1024);
+        for (const char* key : {"a", "b", "c"}) ASSERT_TRUE(rig.Write(key));
+        ASSERT_TRUE(rig.Read("a"));
+        ASSERT_TRUE(rig.Write("d"));
+        ASSERT_FALSE(rig.evicted.empty());
+        EXPECT_EQ(rig.evicted.front(), lru ? "b" : "a");
+        EXPECT_EQ(rig.Has("a"), lru);
+        if (lru) {
+            EXPECT_TRUE(rig.Read("a"));
+        }
+    }
+}
+
+TEST_F(StorageBackendTest, OffsetAllocatorTouchKeepsAKeyWithoutReadingIt) {
+    OffsetEvictionRig rig(data_path, OffsetEvictionPolicy::LRU, 20 * 1024);
+    for (const char* key : {"a", "b", "c"}) ASSERT_TRUE(rig.Write(key));
+    rig.backend->TouchKeys({"a", "absent"});
+    ASSERT_TRUE(rig.Write("d"));
+    ASSERT_FALSE(rig.evicted.empty());
+    EXPECT_EQ(rig.evicted.front(), "b");
+    EXPECT_FALSE(rig.Has("absent"));
+}
+
+// A touch while the master is asked about the victims finds them gone, and a
+// refusal puts them back in their old place.
+TEST_F(StorageBackendTest, OffsetAllocatorLruSurvivesARefusedEviction) {
+    OffsetEvictionRig rig(data_path, OffsetEvictionPolicy::LRU, 20 * 1024);
+    for (const char* key : {"a", "b", "c"}) ASSERT_TRUE(rig.Write(key));
+    rig.refuse = true;
+    rig.during_eviction = [&] { rig.backend->TouchKeys({"a", "b", "c"}); };
+    EXPECT_FALSE(rig.Write("d"));
+    for (const char* key : {"a", "b", "c"}) EXPECT_TRUE(rig.Read(key)) << key;
+    rig.refuse = false;
+    rig.during_eviction = nullptr;
+    ASSERT_TRUE(rig.Write("d"));
+    EXPECT_TRUE(rig.Read("d"));
+}
+
+// The order reads left survives a restart, and re-stamped keys are not taken
+// for torn writes.
+TEST_F(StorageBackendTest, OffsetAllocatorLruOrderSurvivesARestart) {
+    const auto strict = [](OffsetAllocatorBackendConfig& config) {
+        config.persist_mode = OffsetPersistMode::kStrict;
+    };
+    {
+        OffsetEvictionRig rig(data_path, OffsetEvictionPolicy::LRU, 28 * 1024,
+                              strict);
+        for (const char* key : {"a", "b"}) ASSERT_TRUE(rig.Write(key));
+        ASSERT_TRUE(rig.Read("a"));
+        ASSERT_TRUE(rig.Write("c"));  // checkpoints
+        ASSERT_TRUE(rig.evicted.empty());
+    }
+    OffsetEvictionRig rig(data_path, OffsetEvictionPolicy::LRU, 28 * 1024,
+                          strict);
+    for (const char* key : {"a", "b", "c"}) ASSERT_TRUE(rig.Has(key)) << key;
+    for (int i = 0; rig.evicted.empty() && i < 8; ++i) {
+        ASSERT_TRUE(rig.Write("n" + std::to_string(i)));
+    }
+    ASSERT_FALSE(rig.evicted.empty());
+    EXPECT_EQ(rig.evicted.front(), "b");
+}
+
+// The M3.1 KV record: 2,492,416 bytes take a 2,621,440-byte extent, so by
+// record size a full arena reads 95%. Counting extents, the watermark sees it
+// fill up and evicts ahead of the allocator.
+TEST_F(StorageBackendTest, OffsetAllocatorCountsWhatTheAllocatorTakes) {
+    constexpr size_t kValue = 2488320;
+    constexpr int64_t kExtent = 2621440;
+    constexpr int64_t kSlots = 40;
+    for (const bool allocated : {false, true}) {
+        OffsetEvictionRig rig(data_path, OffsetEvictionPolicy::LRU,
+                              kExtent * kSlots,
+                              [&](OffsetAllocatorBackendConfig& config) {
+                                  config.high_ratio = 0.98;
+                                  config.low_ratio = 0.95;
+                                  config.account_allocated_size = allocated;
+                              });
+        for (int i = 0; i < kSlots; ++i) {
+            ASSERT_TRUE(rig.Write("k" + std::to_string(i), kValue)) << i;
+        }
+        // Slot 40 is over 98% by extents; by record size nothing is.
+        EXPECT_EQ(rig.evicted.empty(), !allocated);
+        size_t fewest = kSlots;
+        for (int i = kSlots; i < 3 * kSlots; ++i) {
+            ASSERT_TRUE(rig.Write("k" + std::to_string(i), kValue)) << i;
+            fewest = std::min(fewest, i + 1 - rig.evicted.size());
+        }
+        EXPECT_EQ(rig.backend->GetEvictionSkips(), 0);
+        EXPECT_TRUE(rig.Read("k" + std::to_string(3 * kSlots - 1), kValue));
+        // Driven down to 95% (38 of 40). Without it every room comes from the
+        // fallback, which takes 16 keys at a time.
+        if (allocated) {
+            EXPECT_GE(fewest, 37u);
+        } else {
+            EXPECT_LE(fewest, 25u);
+        }
+        std::cout << "allocated=" << allocated << " fewest=" << fewest << "/"
+                  << kSlots << " evicted=" << rig.evicted.size() << std::endl;
+    }
+}
+
+// Readers, touches and a writer that keeps evicting: every read returns its
+// own bytes or finds the key gone, and the key read all along stays.
+TEST_F(StorageBackendTest, OffsetAllocatorLruUnderConcurrentReads) {
+    OffsetEvictionRig rig(data_path, OffsetEvictionPolicy::LRU, 512 * 1024);
+    ASSERT_TRUE(rig.Write("hot"));
+    std::atomic<bool> stop{false};
+    std::atomic<int> newest{0};
+    std::atomic<int> wrong{0};
+    std::vector<std::thread> readers;
+    // About 100 records fit: the last reader reads what is being evicted.
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t] {
+            for (int n = 0; !stop.load(); ++n) {
+                if (!rig.Read("hot")) ++wrong;
+                const std::string key =
+                    "k" + std::to_string(std::max(0, newest.load() - t * 35));
+                std::string out(1000, '\0');
+                std::unordered_map<std::string, Slice> slices{
+                    {key, Slice{out.data(), out.size()}}};
+                if (rig.backend->BatchLoad(slices).has_value() &&
+                    out != OffsetEvictionRig::Value(key, 1000)) {
+                    ++wrong;
+                }
+                if (n % 16 == 0) rig.backend->TouchKeys({key, "hot"});
+            }
+        });
+    }
+    for (int i = 0; i < 3000; ++i) {
+        // Not timing-dependent: the hot key is used between any two writes.
+        rig.backend->TouchKeys({"hot"});
+        ASSERT_TRUE(rig.Write("k" + std::to_string(i)));
+        newest = i;
+    }
+    stop = true;
+    for (auto& reader : readers) reader.join();
+    EXPECT_EQ(wrong.load(), 0);
+    EXPECT_TRUE(rig.Has("hot"));
+    EXPECT_GT(rig.evicted.size(), 2000u);
+}
+
 TEST_F(StorageBackendTest,
        OffsetAllocatorStorageBackend_Eviction_NoEvictionWhenNONE) {
     // Under default NONE policy, the allocate-fail path still breaks.

@@ -66,8 +66,10 @@ OffsetAllocatorBackendConfig OffsetAllocatorBackendConfig::FromEnvironment() {
     if (policy.has_value()) {
         if (AsciiCaseInsensitiveEquals(*policy, "fifo")) {
             cfg.eviction_policy = OffsetEvictionPolicy::FIFO;
+        } else if (AsciiCaseInsensitiveEquals(*policy, "lru")) {
+            cfg.eviction_policy = OffsetEvictionPolicy::LRU;
         }
-        // NONE is default; LRU reserved for phase 2
+        // NONE is default
     }
 
     constexpr EnvironmentDoubleParseOptions kLegacyRatioParsing{
@@ -123,6 +125,12 @@ OffsetAllocatorBackendConfig OffsetAllocatorBackendConfig::FromEnvironment() {
     cfg.persist_interval_seconds =
         Environ::ReadOr(Variables::MOONCAKE_OFFSET_PERSIST_INTERVAL_SECONDS,
                         cfg.persist_interval_seconds);
+
+    if (const auto allocated =
+            Environ::Read(Variables::MOONCAKE_OFFSET_ACCOUNT_ALLOCATED);
+        allocated.has_value() && *allocated) {
+        cfg.account_allocated_size = true;
+    }
 
     // Record CRC-32C: "0"/"false"/"off" disables per-record checksums.
     if (const auto record_crc =
