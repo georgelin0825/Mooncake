@@ -6748,9 +6748,18 @@ int RealClient::upsert_batch(const std::vector<std::string> &keys,
 std::vector<int64_t> RealClient::batch_get_into(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes) {
+    return batch_get_into(keys, buffers, sizes, false);
+}
+
+std::vector<int64_t> RealClient::batch_get_into(
+    const std::vector<std::string> &keys, const std::vector<void *> &buffers,
+    const std::vector<size_t> &sizes, bool destination_ready) {
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
-            [&]() { return batch_get_into_internal(keys, buffers, sizes); },
+            [&]() {
+                return batch_get_into_internal(keys, buffers, sizes,
+                                               destination_ready);
+            },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
                 std::vector<int64_t> py_results;
@@ -7181,7 +7190,8 @@ RealClient::get_into_ranges_shm_helper_impl(
 std::vector<tl::expected<int64_t, ErrorCode>>
 RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
                                     const std::vector<void *> &buffers,
-                                    const std::vector<size_t> &sizes) {
+                                    const std::vector<size_t> &sizes,
+                                    bool destination_ready) {
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return std::vector<tl::expected<int64_t, ErrorCode>>(
@@ -7200,7 +7210,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
 
     const auto query_results = client_->BatchQuery(keys);
     return batch_get_into_internal(keys, buffers, sizes, query_results,
-                                   LocalDiskOffloadReader{});
+                                   LocalDiskOffloadReader{}, destination_ready);
 }
 
 std::vector<tl::expected<int64_t, ErrorCode>>
@@ -7208,7 +7218,7 @@ RealClient::batch_get_into_internal(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes,
     const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results,
-    const LocalDiskOffloadReader &local_disk_reader) {
+    const LocalDiskOffloadReader &local_disk_reader, bool destination_ready) {
     [[maybe_unused]] auto start_time = std::chrono::steady_clock::now();
     // Validate preconditions
     if (!client_) {
@@ -7409,7 +7419,9 @@ RealClient::batch_get_into_internal(
         // Execute batch transfer
         const auto batch_get_results =
             client_->BatchGet(batch_keys, batch_query_results, batch_slices,
-                              GetBatchGetIntoConfig().group_by_target);
+                              GetBatchGetIntoConfig().group_by_target,
+                              destination_ready && dedup.primaries.size() ==
+                                                       valid_operations.size());
 
         // Process transfer results
         for (size_t j = 0; j < batch_get_results.size(); ++j) {

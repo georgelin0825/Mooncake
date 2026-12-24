@@ -1224,17 +1224,53 @@ TEST_F(HipRelayBatchCopyTest, SampledOwnerCopyIsReportedWithoutThreshold) {
     }
 }
 
-TEST_F(HipRelayBatchCopyTest, RequesterSideAndUntaggedCopiesAreNeverSampled) {
+TEST_F(HipRelayBatchCopyTest, RequesterCopiesAreSampledBelowSlowThreshold) {
     runtime.trace_sample_period = 1;
+    runtime.trace_threshold_ms = 100;
     const std::string requester = "p";
     Copier copier(runtime);
     {
-        RelayCopyTraceScope scope("requester-slot", requester, 9, true);
-        EXPECT_TRUE(copier.Copy(0, Pieces()));
+        RelayCopyTraceScope scope("requester-slot", requester, 9, false);
+        EXPECT_TRUE(copier.CopyOutToReadyDestination(0, Pieces()));
     }
+    ASSERT_EQ(runtime.Traces().size(), 1u);
+    EXPECT_TRUE(runtime.Traces()[0].sampled);
+    EXPECT_TRUE(runtime.Traces()[0].skip_producer_event);
+    EXPECT_FALSE(runtime.Traces()[0].owner_ready_effective);
+    EXPECT_EQ(runtime.Traces()[0].sample_key,
+              RelayTraceSampleKey(requester, 9));
+    EXPECT_LT(runtime.Traces()[0].total_ns, 100000000);
+    runtime.trace_threshold_ms = -1;
+    const auto reads = runtime.ClockReads();
     EXPECT_TRUE(copier.Copy(0, Pieces()));  // no scope
+    EXPECT_EQ(runtime.Traces().size(), 1u);
+    EXPECT_EQ(runtime.ClockReads(), reads);
+}
+
+TEST_F(HipRelayBatchCopyTest, UnsampledRequesterCopiesStayUntimed) {
+    runtime.trace_sample_period = 128;
+    const std::string requester = "p";
+    uint64_t sequence = 0;
+    while (RelayTraceSampled(RelayTraceSampleKey(requester, sequence), 128))
+        ++sequence;
+    RelayCopyTraceScope scope("requester-slot", requester, sequence, false);
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.CopyOutToReadyDestination(0, Pieces()));
     EXPECT_TRUE(runtime.Traces().empty());
-    EXPECT_EQ(runtime.ClockReads(), 0u);  // not timed either
+    EXPECT_EQ(runtime.ClockReads(), 0u);
+}
+
+TEST_F(HipRelayBatchCopyTest, RequesterSamplingPreservesCopyCalls) {
+    FakeHipRuntime plain;
+    Copier baseline(plain);
+    EXPECT_TRUE(baseline.CopyOutToReadyDestination(0, Pieces()));
+    runtime.trace_sample_period = 1;
+    const std::string requester = "p";
+    RelayCopyTraceScope scope("requester-slot", requester, 9, false);
+    Copier sampled(runtime);
+    EXPECT_TRUE(sampled.CopyOutToReadyDestination(0, Pieces()));
+    EXPECT_EQ(runtime.Events(), plain.Events());
+    ASSERT_EQ(runtime.Traces().size(), 1u);
 }
 
 TEST_F(HipRelayBatchCopyTest, UnsampledOwnerCopiesAreNotTimed) {
@@ -1423,7 +1459,7 @@ TEST_F(HipRelayD2DNoCUCopyTest, RefusedNoCUPieceDrainsPrefixWithoutRetry) {
     EXPECT_EQ(runtime.PendingCopies(), 0u);
 }
 
-TEST_F(HipRelayD2DNoCUCopyTest, TraceCountsNoCUPieces) {
+TEST_F(HipRelayD2DNoCUCopyTest, TraceCountsNoCUAttempts) {
     runtime.use_batch = false;
     runtime.d2d_nocu = true;
     runtime.trace_threshold_ms = 0;
@@ -1436,8 +1472,174 @@ TEST_F(HipRelayD2DNoCUCopyTest, TraceCountsNoCUPieces) {
     Copier copier(runtime);
     EXPECT_TRUE(copier.Copy(0, pieces));
     ASSERT_EQ(runtime.Traces().size(), 1u);
-    EXPECT_EQ(runtime.Traces()[0].nocu_pieces, 1u);
+    EXPECT_EQ(runtime.Traces()[0].nocu_attempted_pieces, 1u);
     EXPECT_EQ(runtime.Traces()[0].enqueue_calls, 2u);
+}
+
+TEST_F(HipRelayBatchCopyTest,
+       ReadyDestinationSkipsOrderingAndCompletesPayload) {
+    runtime.defer_payload = true;
+    Copier copier(runtime);
+    for (size_t count : {1u, 3u, 8194u}) {
+        SCOPED_TRACE(count);
+        std::memset(destination, 0, sizeof(destination));
+        runtime.ClearEvents();
+        EXPECT_TRUE(copier.CopyOutToReadyDestination(0, Pieces(count)));
+        const auto events = runtime.Events();
+        EXPECT_EQ(std::count(events.begin(), events.end(), "record null"), 0);
+        EXPECT_EQ(std::count(events.begin(), events.end(), "wait 0"), 0);
+        EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 1);
+        EXPECT_EQ(runtime.PendingCopies(), 0u);
+        EXPECT_EQ(std::memcmp(destination, source, sizeof(source)), 0);
+    }
+}
+
+TEST_F(HipRelayBatchCopyTest,
+       OrdinaryCallsAfterReadyDestinationReestablishOrdering) {
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.CopyOutToReadyDestination(0, Pieces()));
+    EXPECT_TRUE(copier.Copy(0, Pieces()));
+    EXPECT_TRUE(copier.CopyOutToReadyDestination(0, Pieces()));
+    EXPECT_TRUE(copier.Copy(0, Pieces()));
+    const auto events = runtime.Events();
+    EXPECT_EQ(std::count(events.begin(), events.end(), "record null"), 2);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "wait 0"), 2);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 4);
+}
+
+TEST_F(HipRelayBatchCopyTest,
+       ReadyDestinationDoesNotUseProducerEventResources) {
+    for (const auto* phase : {"event", "record", "wait"}) {
+        SCOPED_TRACE(phase);
+        FakeHipRuntime runtime;
+        runtime.fail = phase;
+        Copier copier(runtime);
+        EXPECT_TRUE(copier.CopyOutToReadyDestination(0, Pieces()));
+        EXPECT_EQ(runtime.Events(),
+                  (Events{"device 0",
+                          "stream " + std::to_string(hipStreamNonBlocking),
+                          "batch 3", "sync"}));
+    }
+}
+
+TEST_F(HipRelayBatchCopyTest, ReadyDestinationCreationFailureNeverCopies) {
+    for (const auto* phase : {"device", "stream"}) {
+        SCOPED_TRACE(phase);
+        FakeHipRuntime runtime;
+        runtime.fail = phase;
+        Copier copier(runtime);
+        EXPECT_FALSE(copier.CopyOutToReadyDestination(0, Pieces()));
+        const auto events = runtime.Events();
+        EXPECT_EQ(std::count(events.begin(), events.end(), "batch 3"), 0);
+        EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 0);
+    }
+}
+
+TEST_F(HipRelayBatchCopyTest,
+       ReadyDestinationFailedPrefixDrainsBeforeSuffixRetry) {
+    runtime.fail = "batch";
+    runtime.defer_payload = true;
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.CopyOutToReadyDestination(0, Pieces()));
+    const auto events = runtime.Events();
+    const auto first_sync = std::find(events.begin(), events.end(), "sync");
+    const auto first_retry = std::find(events.begin(), events.end(), "async 4");
+    EXPECT_LT(first_sync, first_retry);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "async 4"), 2);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 2);
+    EXPECT_EQ(runtime.PendingCopies(), 0u);
+    EXPECT_EQ(std::memcmp(destination, source, sizeof(source)), 0);
+}
+
+TEST_F(HipRelayBatchCopyTest,
+       ReadyDestinationUnknownCompletionRetainsCallAndStream) {
+    runtime.sync_results = {hipErrorUnknown, hipErrorUnknown, hipSuccess};
+    runtime.gate_retries = true;
+    runtime.defer_payload = true;
+    auto worker = std::async(std::launch::async, [&] {
+        Copier copier(runtime);
+        return copier.CopyOutToReadyDestination(0, Pieces());
+    });
+    EXPECT_TRUE(runtime.WaitForRetries(1));
+    EXPECT_EQ(worker.wait_for(std::chrono::milliseconds(0)),
+              std::future_status::timeout);
+    runtime.PermitRetries(1);
+    EXPECT_TRUE(runtime.WaitForRetries(2));
+    EXPECT_EQ(worker.wait_for(std::chrono::milliseconds(0)),
+              std::future_status::timeout);
+    const auto held = runtime.Events();
+    EXPECT_EQ(runtime.PendingCopies(), 3u);
+    EXPECT_EQ(std::string(destination, sizeof(destination)),
+              std::string(4, '\0'));
+    EXPECT_EQ(std::count(held.begin(), held.end(), "destroy stream"), 0);
+    runtime.PermitRetries(SIZE_MAX);
+    EXPECT_FALSE(worker.get());
+    EXPECT_EQ(runtime.PendingCopies(), 0u);
+    EXPECT_EQ(std::memcmp(destination, source, sizeof(source)), 0);
+    const auto events = runtime.Events();
+    EXPECT_EQ(std::count(events.begin(), events.end(), "batch 3"), 1);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "sync"), 3);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "destroy stream"), 1);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "destroy event"), 0);
+}
+
+TEST_F(HipRelayBatchCopyTest, ReadyDestinationUnknownPrefixDrainNeverRetries) {
+    runtime.fail = "batch";
+    runtime.defer_payload = true;
+    runtime.sync_results = {hipErrorUnknown, hipSuccess};
+    Copier copier(runtime);
+    EXPECT_FALSE(copier.CopyOutToReadyDestination(0, Pieces()));
+    const auto events = runtime.Events();
+    EXPECT_EQ(std::count(events.begin(), events.end(), "batch 3"), 1);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "async 4"), 0);
+    EXPECT_EQ(runtime.PendingCopies(), 0u);
+}
+
+TEST_F(HipRelayBatchCopyTest,
+       ReadyDestinationCleanupSelectsDeviceAndSkipsUnusedEvent) {
+    {
+        Copier copier(runtime);
+        EXPECT_TRUE(copier.CopyOutToReadyDestination(0, Pieces()));
+        EXPECT_TRUE(copier.CopyOutToReadyDestination(1, Pieces()));
+        runtime.current_device = 7;
+        runtime.ClearEvents();
+    }
+    const auto events = runtime.Events();
+    EXPECT_EQ(std::count(events.begin(), events.end(), "destroy stream"), 2);
+    EXPECT_EQ(std::count(events.begin(), events.end(), "destroy event"), 0);
+    EXPECT_EQ(events.back(), "device 7");
+}
+
+TEST_F(HipRelayBatchCopyTest, ReadyDestinationEmptyBatchNeedsNoRuntimeCalls) {
+    Copier copier(runtime);
+    EXPECT_TRUE(copier.CopyOutToReadyDestination(0, Pieces(0)));
+    EXPECT_TRUE(runtime.Events().empty());
+}
+
+TEST_F(HipRelayD2DNoCUCopyTest, TraceIncludesRefusedNoCUAttempt) {
+    runtime.use_batch = false;
+    runtime.d2d_nocu = true;
+    runtime.defer_payload = true;
+    runtime.async_fail_at = 2;
+    runtime.trace_threshold_ms = 0;
+    char targets[3][4] = {};
+    MarkDevice(source);
+    std::vector<Piece> pieces;
+    for (auto& target : targets) {
+        MarkDevice(target);
+        pieces.push_back({target, source, sizeof(source)});
+    }
+    Copier copier(runtime);
+    EXPECT_FALSE(copier.Copy(0, pieces));
+    ASSERT_EQ(runtime.Traces().size(), 1u);
+    EXPECT_EQ(runtime.Traces()[0].nocu_attempted_pieces, 2u);
+    EXPECT_EQ(runtime.Traces()[0].enqueue_calls, 2u);
+    EXPECT_FALSE(runtime.Traces()[0].ok);
+    EXPECT_EQ(runtime.ClassifyCalls(), 4u);
+    EXPECT_EQ(std::memcmp(targets[0], source, sizeof(source)), 0);
+    EXPECT_EQ(targets[1][0], 0);
+    EXPECT_EQ(targets[2][0], 0);
+    EXPECT_EQ(runtime.PendingCopies(), 0u);
 }
 
 }  // namespace

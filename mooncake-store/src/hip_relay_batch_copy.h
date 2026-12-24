@@ -69,7 +69,9 @@ struct RelayCopyTrace {
     bool batch = false;
     bool ok = false;
     bool skip_producer_event = false;
-    size_t nocu_pieces = 0;  // pieces copied with the NoCU kind
+    // NoCU enqueue attempts, including a refused submission. A successful
+    // enqueue accepts the request. Completion is established by Drain.
+    size_t nocu_attempted_pieces = 0;
     bool owner_ready_effective = false;
     bool bytes_overflow = false;
     size_t pieces = 0;
@@ -94,7 +96,7 @@ struct RelayCopyTrace {
 // CPU tests can exercise ordering and unresolved completion without a device.
 // MC_RELAY_D2D_NOCU: unset, empty or "0" is off. Otherwise, with batching
 // off, a relay piece whose source and destination are both device memory is
-// copied with hipMemcpyDeviceToDeviceNoCU (no compute-unit kernel). Every
+// submitted with hipMemcpyDeviceToDeviceNoCU. Every
 // other piece, and every piece while batching, keeps hipMemcpyDefault.
 inline bool RelayUseD2DNoCU(const char* env) {
     return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
@@ -148,6 +150,15 @@ class HipRelayBatchCopier {
         return CopyImpl(device, pieces, true);
     }
 
+    // Only staged requester READ after the owner has completed production of
+    // its source slot. The caller holds an exclusively writable destination
+    // whose previous accesses completed, through this copy's completion.
+    template <class Piece>
+    bool CopyOutToReadyDestination(int32_t device,
+                                   const std::vector<Piece>& pieces) {
+        return CopyImpl(device, pieces, true);
+    }
+
     // Only staged owner one-hop requests establish both sides ready.
     // Direct caller buffers retain the existing producer ordering.
     template <class Piece>
@@ -168,7 +179,9 @@ class HipRelayBatchCopier {
         uint64_t sample_key = 0;
         bool sampled = false;
         if (period != 0 && context.requester != nullptr &&
-            RelayTraceOwnerPath(context.path)) {
+            (RelayTraceOwnerPath(context.path) ||
+             (context.path != nullptr &&
+              std::strcmp(context.path, "requester-slot") == 0))) {
             sample_key =
                 RelayTraceSampleKey(*context.requester, context.sequence);
             sampled = RelayTraceSampled(sample_key, period);
@@ -304,8 +317,8 @@ class HipRelayBatchCopier {
             // on the same ordered stream. A refused piece stops further
             // submissions; what was queued before it is drained, never
             // resubmitted.
-            // MC_RELAY_D2D_NOCU: device-to-device pieces skip the compute
-            // units. The pointers are classified only when it is on.
+            // MC_RELAY_D2D_NOCU selects the NoCU API kind for device-to-device
+            // pieces. The pointers are classified only when it is on.
             const bool d2d_nocu = runtime_.D2DNoCU();
             for (size_t i = 0; ok && i < pieces.size(); ++i) {
                 const bool nocu =
@@ -315,7 +328,7 @@ class HipRelayBatchCopier {
                 ok = Check(Enqueue(trace, &dsts[i], &srcs[i], &sizes[i], 1,
                                    nullptr, entry.stream, nocu),
                            "enqueue piece copy", device);
-                if (nocu && trace) ++trace->nocu_pieces;
+                if (nocu && trace) ++trace->nocu_attempted_pieces;
             }
             return Drain(entry.stream, device, trace) && ok;
         }

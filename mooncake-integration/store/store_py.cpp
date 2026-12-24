@@ -3728,19 +3728,41 @@ NB_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
                const std::vector<uintptr_t> &buffer_ptrs,
-               const std::vector<size_t> &sizes) {
+               const std::vector<size_t> &sizes, bool destination_ready) {
                 std::vector<void *> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
                     buffers.push_back(reinterpret_cast<void *>(ptr));
                 }
+                if (destination_ready) {
+                    auto client =
+                        std::dynamic_pointer_cast<RealClient>(self.store_);
+                    if (!client) {
+                        LOG(ERROR)
+                            << "destination_ready requires a local RealClient";
+                        return std::vector<int64_t>(
+                            keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                    }
+                    py::gil_scoped_release release;
+                    return client->batch_get_into(keys, buffers, sizes, true);
+                }
                 py::gil_scoped_release release;
                 return self.store_->batch_get_into(keys, buffers, sizes);
             },
             py::arg("keys"), py::arg("buffer_ptrs"), py::arg("sizes"),
+            py::kw_only(), py::arg("destination_ready") = false,
             "Get object data directly into pre-allocated buffers for "
             "multiple "
-            "keys")
+            "keys. destination_ready requires caller-completed prior accesses "
+            "and "
+            "exclusive writable destinations held through completion. Only "
+            "staged local-client relay READ copy-out may skip null-stream "
+            "ordering.")
+        .def("supports_get_destination_ready",
+             [](MooncakeStorePyWrapper &self) {
+                 return std::dynamic_pointer_cast<RealClient>(self.store_) !=
+                        nullptr;
+             })
         .def(
             "put_from",
             [](MooncakeStorePyWrapper &self, const std::string &key,
